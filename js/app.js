@@ -5,7 +5,7 @@ import { fmt, fmtDate, fmtDateShort, dayName, today, isoDate, addDays, diffDays,
 import { calcRollingBalance, calcProjectedBalances, getCurrentCycle, getCycleForDate, calcDailyAllowance, getCycleBreakdown, generateDistributionChildren, getSavingsTarget } from './engine.js';
 import { signInWithGoogle, handleRedirectResult, signOutUser, auth } from './firebase.js';
 import { initSync, queueWrite, queueDelete, syncState, onSync, pullFromFirestore, uploadAllToFirestore, flushSyncQueue, getPendingSyncCount, downloadAllFromCloud, getCloudCounts, pingFirestore, getLastUploadReport } from './sync.js';
-import { fetchReviewable, proposeForItem, confirmImport, ignoreImport, loadLearnedRules, upsertLearnedRule, processAutoAccepts, isAutoAcceptOn, setImportCutoff, findPossibleDuplicate, requestBankPullNow, addIgnoreRule, fingerprintFor, markImported } from './bankimport.js';
+import { fetchReviewable, proposeForItem, confirmImport, ignoreImport, loadLearnedRules, upsertLearnedRule, processAutoAccepts, isAutoAcceptOn, setImportCutoff, findPossibleDuplicate, requestBankPullNow, addIgnoreRule, fingerprintFor, markImported, spendDateFor } from './bankimport.js';
 
 const state = {
   view: 'balance',
@@ -375,7 +375,7 @@ async function populateBalanceReviewStack() {
         <span style="font-size:20px">💳</span>
         <div style="flex:1;min-width:0">
           <div style="font-weight:700;font-size:15px;color:var(--text)">${fmt(Math.abs(p.signedAmount))} · ${String(p.name).replace(/</g, '&lt;')}${front.bankStatus === 'pending' ? ' <span style="font-size:9px;font-weight:700;color:#1a73e8;background:#e8f0fe;border-radius:6px;padding:1px 5px;vertical-align:middle">PENDING</span>' : ''}</div>
-          <div style="font-size:12px;color:var(--text-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${cat ? cat.icon + ' ' + cat.name : 'Uncategorised'} · ${fmtDate(front.date)}${more > 0 ? ` · +${more} more` : ''}</div>
+          <div style="font-size:12px;color:var(--text-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${cat ? cat.icon + ' ' + cat.name : 'Uncategorised'} · ${fmtDate(spendDateFor(front))}${more > 0 ? ` · +${more} more` : ''}</div>
         </div>
       </div>
       ${dup ? `<div style="font-size:12px;color:#e65100;margin-top:6px">⚠️ Might already be logged — tap Edit to check.</div>` : ''}
@@ -386,17 +386,36 @@ async function populateBalanceReviewStack() {
       </div>
     </div>`;
 
-  host.querySelector('#bal-rev-confirm').onclick = async () => {
-    if (dup && !confirm('This looks like a transaction you already logged manually. Add it anyway?')) return;
-    await confirmImport(front, { name: p.name, categoryId: p.categoryId, note: p.name });
-    if (p.isDebit) await upsertLearnedRule(p.token, { name: p.name, categoryId: p.categoryId });
-    // Re-render the whole balance so the figure updates with the new transaction
-    // (this also repaints the review stack).
-    renderBalance();
+  // Lock the card and show it's working straight away, so a slow save never
+  // looks like the tap was missed (and can't be double-submitted).
+  const busy = async (work, after) => {
+    host.querySelectorAll('button').forEach(b => { b.disabled = true; });
+    host.style.opacity = '0.5';
+    try { await work(); }
+    catch (e) {
+      console.error('review action failed', e);
+      showToast('Couldn\'t save that — please try again');
+      host.style.opacity = '';
+      host.querySelectorAll('button').forEach(b => { b.disabled = false; });
+      return;
+    }
+    host.style.opacity = '';
+    after();
   };
-  host.querySelector('#bal-rev-ignore').onclick = async () => {
-    await ignoreImport(front.id);
-    populateBalanceReviewStack();
+  host.querySelector('#bal-rev-confirm').onclick = () => {
+    if (dup && !confirm('This looks like a transaction you already logged manually. Add it anyway?')) return;
+    busy(async () => {
+      await confirmImport(front, { name: p.name, categoryId: p.categoryId, note: p.name });
+      if (p.isDebit) await upsertLearnedRule(p.token, { name: p.name, categoryId: p.categoryId });
+    }, () => {
+      showToast('Added to transactions');
+      // Re-render the whole balance so the figure updates with the new
+      // transaction (this also repaints the review stack).
+      renderBalance();
+    });
+  };
+  host.querySelector('#bal-rev-ignore').onclick = () => {
+    busy(() => ignoreImport(front.id), () => { showToast('Ignored'); populateBalanceReviewStack(); });
   };
   host.querySelector('#bal-rev-edit').onclick = () => openBankReviewSheet(() => renderBalance());
 }
@@ -7411,7 +7430,7 @@ async function renderSettings() {
         </div>
       </div>
       ${syncSection}
-      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 16 Oct 2026 at 17:43 BST (v101)</div>
+      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 6 Nov 2026 at 13:48 GMT (v102)</div>
     </div>
   `;
   viewContainer.querySelector('#savings-target-row').onclick = () => openSavingsSheet();
@@ -7685,22 +7704,46 @@ async function renderBankImport() {
 }
 
 // One review card's HTML (shared by the Settings screen and the pop-up sheet).
+// Unsaved edits on review cards (date, cost/income, category, description),
+// keyed by import-queue id. Kept outside the cards so they survive the list
+// refreshing after another card is confirmed or ignored.
+const reviewEdits = new Map();
+
+function incomeDefaultCat(catMap) {
+  const incomeCats = Object.values(catMap).filter(c => c.isIncome && !c.isArchived)
+    .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
+  return (incomeCats.find(c => c.id === 13) || incomeCats[0])?.id ?? null;
+}
+
+// A review card's current values: the user's unsaved edits over the defaults.
+function reviewState(item, p, catMap) {
+  const type = p.isDebit ? 'expense' : 'income';
+  const defaults = {
+    date: spendDateFor(item),
+    type,
+    cat: type === 'expense' ? p.categoryId : incomeDefaultCat(catMap),
+    desc: (p.promptDetail && p.confidence === 'high') ? `${p.name} – ` : p.name,
+  };
+  return { ...defaults, ...(reviewEdits.get(String(item.id)) || {}) };
+}
+
 function bankReviewCardHTML({ item, p, i, dup }, catMap) {
-  const cat = catMap[p.categoryId];
-  const prefill = (p.promptDetail && p.confidence === 'high') ? `${p.name} – ` : p.name;
+  const st = reviewState(item, p, catMap);
+  const cat = catMap[st.cat];
+  const isCost = st.type === 'expense';
   return `
     <div class="settings-card" style="margin:8px 12px;padding:12px${dup ? ';border:1.5px solid #e65100' : ''}">
       <div style="display:flex;justify-content:space-between;align-items:baseline">
         <div style="font-weight:700;font-size:16px">${fmt(Math.abs(p.signedAmount))}${p.isDebit ? '' : ' (refund)'}${item.bankStatus === 'pending' ? ' <span style="font-size:10px;font-weight:700;letter-spacing:.05em;color:#1a73e8;background:#e8f0fe;border-radius:8px;padding:2px 6px;vertical-align:middle">PENDING</span>' : ''}</div>
-        <button class="bi-date" data-idx="${i}" style="font-size:12px;color:#1a73e8;font-weight:600;background:none;border:none;cursor:pointer;padding:0"><span class="bi-date-label">${fmtDate(item.date)}</span> ✎</button>
+        <button class="bi-date" data-idx="${i}" style="font-size:12px;color:#1a73e8;font-weight:600;background:none;border:none;cursor:pointer;padding:0"><span class="bi-date-label">${fmtDate(st.date)}</span> ✎</button>
       </div>
       ${item.bankStatus === 'pending' ? `<div style="font-size:12px;color:var(--text-2);margin-top:4px">Still settling at the bank — the amount may change slightly; it's updated automatically once it posts.</div>` : ''}
       ${dup ? `<div style="font-size:12px;color:#e65100;margin-top:4px">⚠️ Looks like a transaction you already logged — check before confirming.</div>` : ''}
       <div style="font-size:11px;color:var(--text-2);margin:2px 0 8px;word-break:break-word">${String(item.description || '').replace(/</g, '&lt;')}</div>
-      <input class="form-input bi-desc" data-idx="${i}" value="${String(prefill).replace(/"/g, '&quot;')}" style="margin-bottom:8px">
+      <input class="form-input bi-desc" data-idx="${i}" value="${String(st.desc).replace(/"/g, '&quot;')}" style="margin-bottom:8px">
       <div style="display:flex;gap:6px;margin-bottom:8px">
-        <button class="bi-type" data-idx="${i}" data-type="expense" style="flex:1;padding:7px;border-radius:8px;border:1.5px solid var(--border);cursor:pointer;font-size:13px;${p.isDebit ? 'background:#1a73e8;color:#fff;font-weight:600' : 'background:transparent;color:var(--text-2)'}">Cost</button>
-        <button class="bi-type" data-idx="${i}" data-type="income" style="flex:1;padding:7px;border-radius:8px;border:1.5px solid var(--border);cursor:pointer;font-size:13px;${!p.isDebit ? 'background:#43a047;color:#fff;font-weight:600' : 'background:transparent;color:var(--text-2)'}">Income</button>
+        <button class="bi-type" data-idx="${i}" data-type="expense" style="flex:1;padding:7px;border-radius:8px;border:1.5px solid var(--border);cursor:pointer;font-size:13px;${isCost ? 'background:#1a73e8;color:#fff;font-weight:600' : 'background:transparent;color:var(--text-2)'}">Cost</button>
+        <button class="bi-type" data-idx="${i}" data-type="income" style="flex:1;padding:7px;border-radius:8px;border:1.5px solid var(--border);cursor:pointer;font-size:13px;${!isCost ? 'background:#43a047;color:#fff;font-weight:600' : 'background:transparent;color:var(--text-2)'}">Income</button>
       </div>
       <button class="bi-cat" data-idx="${i}" style="width:100%;text-align:left;padding:9px 10px;border:1.5px solid var(--border);border-radius:8px;background:transparent;cursor:pointer">
         <span class="bi-cat-label">${cat ? cat.icon + ' ' + cat.name : 'Choose category'}</span>
@@ -7722,19 +7765,31 @@ function wireBankReviewCards(root, rows, cats, catMap, afterAction) {
   const all = Object.values(catMap);
   const expenseCats = all.filter(c => !c.isIncome && !c.isArchived).sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
   const incomeCats = all.filter(c => c.isIncome && !c.isArchived).sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
-  const incomeDefault = (incomeCats.find(c => c.id === 13) || incomeCats[0])?.id ?? null;
+  const incomeDefault = incomeDefaultCat(catMap);
 
+  // Current values per card, starting from any unsaved edits (see reviewEdits).
   const chosenCat = {}, chosenType = {}, chosenDate = {};
   rows.forEach(({ item, p, i }) => {
-    chosenType[i] = p.isDebit ? 'expense' : 'income';
-    chosenCat[i] = p.isDebit ? p.categoryId : incomeDefault;
-    chosenDate[i] = item.date;
+    const st = reviewState(item, p, catMap);
+    chosenType[i] = st.type;
+    chosenCat[i] = st.cat;
+    chosenDate[i] = st.date;
   });
+  // Save a card's unsaved edits so a list refresh doesn't discard them.
+  const remember = (i, patch) => {
+    const id = String(rows[i].item.id);
+    reviewEdits.set(id, { ...(reviewEdits.get(id) || {}), ...patch });
+  };
+
+  root.querySelectorAll('.bi-desc').forEach(inp => inp.addEventListener('input', () => {
+    remember(Number(inp.dataset.idx), { desc: inp.value });
+  }));
 
   root.querySelectorAll('.bi-date').forEach(btn => btn.onclick = () => {
     const i = Number(btn.dataset.idx);
     openDatePicker(chosenDate[i] || today(), today(), d => {
       chosenDate[i] = d;
+      remember(i, { date: d });
       btn.querySelector('.bi-date-label').textContent = fmtDate(d);
     });
   });
@@ -7745,6 +7800,7 @@ function wireBankReviewCards(root, rows, cats, catMap, afterAction) {
     if (chosenType[i] === t) return;
     chosenType[i] = t;
     chosenCat[i] = t === 'expense' ? (rows[i].p.isDebit ? rows[i].p.categoryId : 28) : incomeDefault;
+    remember(i, { type: t, cat: chosenCat[i] });
     root.querySelectorAll(`.bi-type[data-idx="${i}"]`).forEach(b => {
       const active = b.dataset.type === t;
       const activeBg = b.dataset.type === 'income' ? '#43a047' : '#1a73e8';
@@ -7762,32 +7818,55 @@ function wireBankReviewCards(root, rows, cats, catMap, afterAction) {
     const list = chosenType[idx] === 'income' ? incomeCats : expenseCats;
     openCategoryPicker(list, chosenCat[idx], (catId, name, icon) => {
       chosenCat[idx] = catId;
+      remember(Number(idx), { cat: catId });
       btn.querySelector('.bi-cat-label').textContent = `${icon} ${name}`;
     });
   });
 
-  root.querySelectorAll('.bi-confirm').forEach(btn => btn.onclick = async () => {
+  // Run a card action with instant feedback: the card dims and its buttons lock
+  // straight away (so a slow save never looks like nothing happened, and a
+  // second tap can't double-submit), the card drops out once saved, and then
+  // the list refreshes. A failure is reported rather than silently swallowed.
+  async function runCardAction(btn, work, doneMsg) {
+    const card = btn.closest('.settings-card');
+    const btns = card ? [...card.querySelectorAll('button, input')] : [btn];
+    btns.forEach(b => { b.disabled = true; });
+    if (card) { card.style.opacity = '0.45'; card.style.pointerEvents = 'none'; }
+    try {
+      await work();
+    } catch (e) {
+      console.error('review action failed', e);
+      btns.forEach(b => { b.disabled = false; });
+      if (card) { card.style.opacity = ''; card.style.pointerEvents = ''; }
+      showToast('Couldn\'t save that — please try again');
+      return;
+    }
+    reviewEdits.delete(String(rows[Number(btn.dataset.idx)].item.id));
+    if (card) card.style.display = 'none';
+    showToast(doneMsg);
+    try { await afterAction(); } catch (e) { console.error('review refresh failed', e); }
+  }
+
+  root.querySelectorAll('.bi-confirm').forEach(btn => btn.onclick = () => {
     const i = Number(btn.dataset.idx);
     const { item, p, dup } = rows[i];
     if (dup && !confirm('This looks like a transaction you already logged manually. Add it anyway?')) return;
     const desc = (root.querySelector(`.bi-desc[data-idx="${i}"]`).value || '').trim();
     const categoryId = chosenCat[i] ?? p.categoryId;
     const type = chosenType[i];
-    await confirmImport(item, { name: p.name, categoryId, note: desc, type, date: chosenDate[i] });
-    // Teach the rules engine for costs only — learning a category from an
-    // occasional refund would wrongly file the merchant's future purchases.
-    if (type === 'expense') {
-      const learnName = (desc.split('–')[0] || p.name).trim() || p.name;
-      await upsertLearnedRule(p.token, { name: learnName, categoryId });
-    }
-    showToast('Added to transactions');
-    afterAction();
+    runCardAction(btn, async () => {
+      await confirmImport(item, { name: p.name, categoryId, note: desc, type, date: chosenDate[i] });
+      // Teach the rules engine for costs only — learning a category from an
+      // occasional refund would wrongly file the merchant's future purchases.
+      if (type === 'expense') {
+        const learnName = (desc.split('–')[0] || p.name).trim() || p.name;
+        await upsertLearnedRule(p.token, { name: learnName, categoryId });
+      }
+    }, 'Added to transactions');
   });
 
-  root.querySelectorAll('.bi-ignore').forEach(btn => btn.onclick = async () => {
-    await ignoreImport(rows[Number(btn.dataset.idx)].item.id);
-    showToast('Ignored');
-    afterAction();
+  root.querySelectorAll('.bi-ignore').forEach(btn => btn.onclick = () => {
+    runCardAction(btn, () => ignoreImport(rows[Number(btn.dataset.idx)].item.id), 'Ignored');
   });
 
   root.querySelectorAll('.bi-distribute').forEach(btn => btn.onclick = () => {
@@ -7799,17 +7878,18 @@ function wireBankReviewCards(root, rows, cats, catMap, afterAction) {
     const signed = type === 'expense' ? -Math.abs(p.signedAmount) : Math.abs(p.signedAmount);
     // Close the review sheet (if this card is in one) so the entry editor is
     // unobstructed, then open it in distribute mode linked to this import.
+    reviewEdits.delete(String(item.id));
     root.closest('.sheet-overlay')?.remove();
     openEntry(type, { amount: signed, categoryId, note: desc, date: chosenDate[i] || item.date }, null, true, item);
   });
 
-  root.querySelectorAll('.bi-always-ignore').forEach(btn => btn.onclick = async () => {
+  root.querySelectorAll('.bi-always-ignore').forEach(btn => btn.onclick = () => {
     const { item, p } = rows[Number(btn.dataset.idx)];
     if (!confirm(`Always ignore transactions from "${p.name}"? They won't be imported in future.`)) return;
-    await addIgnoreRule(p.token, p.name);
-    await ignoreImport(item.id);
-    showToast('Will always ignore ' + p.name);
-    afterAction();
+    runCardAction(btn, async () => {
+      await addIgnoreRule(p.token, p.name);
+      await ignoreImport(item.id);
+    }, 'Will always ignore ' + p.name);
   });
 }
 

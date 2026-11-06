@@ -103,6 +103,16 @@ function titleCase(s) {
     .map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
 }
 
+// The day the spend actually happened. Usually the bank's date, but TfL
+// contactless travel is billed overnight as one "TFL TRAVEL CH" charge dated
+// the day AFTER the journeys, so that's moved back a day to the day of travel.
+// Only the travel charge is shifted (not e.g. Oyster top-ups, paid same-day).
+export function spendDateFor(item) {
+  if (!item?.date) return item?.date;
+  const norm = normaliseDescriptor(item.description || item.merchant || '');
+  return /\btfl travel\b/.test(norm) ? shiftDate(item.date, -1) : item.date;
+}
+
 // Cost or income? The bank's transaction_type is authoritative: DEBIT is a
 // cost, CREDIT (a refund or payment) is income. Only fall back to the amount
 // sign when the type is missing — on a credit card the sign alone is ambiguous.
@@ -247,9 +257,12 @@ export function cutoffFrom(meta) {
 // single source of truth for the badge, the review screen and auto-accept, so
 // they can never disagree about what's outstanding.
 export async function fetchReviewable() {
-  const [meta, pending, ignoreRules, learned] = await Promise.all([
+  const [meta, fetched, ignoreRules, learned] = await Promise.all([
     getBankMeta(), fetchPending(), loadIgnoreRules(), loadLearnedRules(),
   ]);
+  // Drop anything already confirmed/ignored in this session, even if Firestore
+  // hasn't caught up yet.
+  const pending = fetched.filter(i => !actionedIds.has(String(i.id)));
   const cutoff = cutoffFrom(meta);
   const afterCutoff = cutoff ? pending.filter(i => (i.date || '') > cutoff) : pending;
 
@@ -300,10 +313,22 @@ export async function requestBankPullNow() {
   return true;
 }
 
+// Queue rows actioned in this app session (confirmed/ignored). Remembered
+// locally so the review lists drop them straight away, even before Firestore
+// has written the new status.
+const actionedIds = new Set();
+
+// Mark a queue row as actioned. Recorded locally at once; the Firestore write
+// is not awaited, because its promise only settles when the server
+// acknowledges it — on a patchy phone connection that stalled Confirm/Ignore
+// for a long time, leaving the screen unchanged. Firestore keeps the write and
+// sends it when it can.
 async function markImport(id, status, extra = {}) {
+  actionedIds.add(String(id));
   if (!auth.currentUser) return;
-  await setDoc(doc(firestore, 'users', auth.currentUser.uid, 'importQueue', String(id)),
-    { status, actionedAt: new Date().toISOString(), ...extra }, { merge: true });
+  setDoc(doc(firestore, 'users', auth.currentUser.uid, 'importQueue', String(id)),
+    { status, actionedAt: new Date().toISOString(), ...extra }, { merge: true })
+    .catch(e => console.warn('importQueue status write failed', id, e?.message));
 }
 
 // ── Learned rules ─────────────────────────────────────────────────────────────
@@ -382,7 +407,7 @@ export async function confirmImport(item, { name, categoryId, note, type, date }
       // Keep the user's category and note, and the EARLIER date — the pending
       // row carries the day the spend was made; the booked date is often the
       // later day it settled.
-      const spendDate = [pendingMatch.date, item.date].filter(Boolean).sort()[0] || item.date;
+      const spendDate = [pendingMatch.date, spendDateFor(item)].filter(Boolean).sort()[0] || item.date;
       await db.transactions.update(pendingMatch.id, {
         amount: signedAmount, date: spendDate, bankTransactionId: bankId,
         bankFingerprint: fp, bankStatus: 'booked', updatedAt: now,
@@ -405,8 +430,9 @@ export async function confirmImport(item, { name, categoryId, note, type, date }
     // again (same merchant, same amount, same day — e.g. re-fetched under a new
     // id). A second pending charge on another day, even for an identical amount,
     // is a genuine second spend and must come through.
+    const seenDates = [item.date, spendDateFor(item)];
     const sameCharge = fp ? (await db.transactions.where('bankFingerprint').equals(fp).toArray())
-      .some(t => t.date === item.date) : false;
+      .some(t => seenDates.includes(t.date)) : false;
     if (sameCharge) {
       await markImport(item.id, 'imported', { note: 'same pending charge re-seen' });
       return null;
@@ -414,7 +440,7 @@ export async function confirmImport(item, { name, categoryId, note, type, date }
   }
 
   const txn = {
-    date: date || item.date, amount: signedAmount, categoryId,
+    date: date || spendDateFor(item), amount: signedAmount, categoryId,
     note: (note != null ? note : name || '').trim(),
     type: isDebit ? 'expense' : 'income', distributionId: null,
     bankTransactionId: bankId, bankFingerprint: fp, bankStatus, source: 'truelayer',
