@@ -37,7 +37,10 @@ export const SEED_RULES = [
   { match: 'coop', name: 'Co-op', categoryId: 2 },
   // Transport (cat 1)
   { match: 'tfl', name: 'Transport for London', categoryId: 1,
-    amountRules: [ { match: 'eq', value: 1.75, name: 'Bus', categoryId: 1 },
+    // A single bus fare (£1.85 from 2026; £1.75 before) is a bus trip; any
+    // other TfL amount is treated as Tube.
+    amountRules: [ { match: 'eq', value: 1.85, name: 'Bus', categoryId: 1 },
+                   { match: 'eq', value: 1.75, name: 'Bus', categoryId: 1 },
                    { match: 'default', name: 'Tube', categoryId: 1 } ] },
   { match: 'trainline', name: 'Trainline', categoryId: 1 },
   { match: 'national rail', name: 'Train', categoryId: 1 },
