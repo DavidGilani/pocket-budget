@@ -5374,8 +5374,10 @@ async function openCharityEditor(existing, onSaved) {
 // collapsible "Paid back" section so the live list stays short.
 async function renderMoneyFriendOwe() {
   const loans = await db.friendLoans.toArray();
-  const outstanding = loans.filter(l => !l.isPaid).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-  const paid = loans.filter(l => l.isPaid).sort((a, b) => (b.paidDate || b.date || '').localeCompare(a.paidDate || a.date || ''));
+  // A loan is settled once paid back or let go (written off).
+  const settled = l => l.isPaid || l.writtenOff;
+  const outstanding = loans.filter(l => !settled(l)).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  const paid = loans.filter(settled).sort((a, b) => (b.paidDate || b.writtenOffDate || b.date || '').localeCompare(a.paidDate || a.writtenOffDate || a.date || ''));
   const showPaid = state.mfoShowPaid === true;
 
   const back = `<button class="icon-btn" onclick="window.app.goBack()"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="15 18 9 12 15 6"/></svg></button>`;
@@ -5385,7 +5387,7 @@ async function renderMoneyFriendOwe() {
       <input type="checkbox" class="mfo-check" data-id="${l.id}" ${isPaidRow ? 'checked' : ''} style="width:20px;height:20px;flex-shrink:0;accent-color:var(--blue);cursor:pointer">
       <div class="mfo-open" data-id="${l.id}" style="flex:1;min-width:0;cursor:pointer">
         <div style="font-size:15px;font-weight:600;${isPaidRow ? 'text-decoration:line-through;color:var(--text-2)' : ''}">${l.person || 'Someone'}</div>
-        <div style="font-size:12px;color:var(--text-2)">Lent ${l.date ? fmtDate(l.date) : '—'}${isPaidRow && l.paidDate ? ` · paid ${fmtDate(l.paidDate)}` : ''}${l.note ? ` · ${l.note}` : ''}</div>
+        <div style="font-size:12px;color:var(--text-2)">Lent ${l.date ? fmtDate(l.date) : '—'}${isPaidRow && l.writtenOff ? ` · let go${l.writtenOffDate ? ' ' + fmtDate(l.writtenOffDate) : ''}` : isPaidRow && l.paidDate ? ` · paid ${fmtDate(l.paidDate)}` : ''}${l.note ? ` · ${l.note}` : ''}</div>
       </div>
       <div class="mfo-open" data-id="${l.id}" style="font-size:16px;font-weight:700;white-space:nowrap;cursor:pointer;${isPaidRow ? 'color:var(--text-2)' : ''}">${bgFmt(Math.abs(Number(l.amount) || 0))}</div>
     </div>`;
@@ -5412,7 +5414,7 @@ async function renderMoneyFriendOwe() {
       ${paid.length > 0 ? `
         <div style="padding:8px 12px 0">
           <button id="mfo-toggle-paid" style="width:100%;display:flex;align-items:center;justify-content:space-between;background:none;border:none;cursor:pointer;padding:10px 4px;color:var(--text-2);font-size:13px;font-weight:600">
-            <span>Paid back (${paid.length})</span>
+            <span>Paid back / let go (${paid.length})</span>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="transform:rotate(${showPaid ? '180' : '0'}deg);transition:transform .15s"><polyline points="6 9 12 15 18 9"/></svg>
           </button>
         </div>
@@ -5434,11 +5436,74 @@ async function renderMoneyFriendOwe() {
   delegate(screen, 'change', '.mfo-check', async (e, el) => {
     const id = Number(el.dataset.id);
     const paidNow = el.checked;
-    await db.friendLoans.update(id, { isPaid: paidNow, paidDate: paidNow ? today() : null });
+    // Unticking reopens the loan, whether it was paid back or let go.
+    await db.friendLoans.update(id, paidNow
+      ? { isPaid: true, paidDate: today() }
+      : { isPaid: false, paidDate: null, writtenOff: false, writtenOffDate: null });
     queueWrite('friendLoans', id).catch(() => {});
-    if (paidNow) showToast('Marked as paid back');
     reRender();
+    if (paidNow) {
+      const loan = await db.friendLoans.get(id);
+      if (loan) openLoanFollowUp(loan, 'paid', reRender);
+    }
   });
+}
+
+// Follow-up after settling a loan:
+//   'paid'     — they paid me back: offer to log it as income, or undo.
+//   'writeoff' — I've let it go: log it as an extra cost, or note it's already
+//                been counted as a cost (e.g. the original spend is already in
+//                my transactions), or undo.
+function openLoanFollowUp(loan, mode, onDone) {
+  const amt = Math.abs(Number(loan.amount) || 0);
+  const who = loan.person || 'Someone';
+  const what = loan.note ? ` – ${loan.note}` : '';
+  const isPaid = mode === 'paid';
+  const overlay = document.createElement('div');
+  overlay.className = 'sheet-overlay';
+  document.body.appendChild(overlay);
+  const close = () => { overlay.remove(); onDone?.(); };
+  overlay.onclick = e => { if (e.target === overlay) close(); };
+  overlay.innerHTML = `
+    <div class="sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <span class="sheet-title">${isPaid ? 'Marked as paid back' : 'Let go'}</span>
+        <button class="sheet-close" id="lf-close">✕</button>
+      </div>
+      <div class="sheet-body" style="padding:16px">
+        <div style="font-size:14px;color:var(--text-2);line-height:1.5;margin-bottom:14px">
+          ${isPaid
+            ? `${who} paid back <b style="color:var(--text)">${bgFmt(amt)}</b>${what}. Log it as income too?`
+            : `You're no longer expecting <b style="color:var(--text)">${bgFmt(amt)}</b> back from ${who}${what}. How should it count?`}
+        </div>
+        ${isPaid
+          ? `<button class="btn btn-primary btn-full" id="lf-log" style="margin-bottom:8px">Log as income</button>`
+          : `<button class="btn btn-primary btn-full" id="lf-log" style="margin-bottom:8px">Log as an extra cost</button>
+             <button class="btn btn-full" id="lf-counted" style="margin-bottom:8px">Already counted as a cost</button>`}
+        <div style="display:flex;gap:8px">
+          <button class="btn" id="lf-undo" style="flex:1;background:transparent;border:1.5px solid var(--border);color:var(--text-2)">Undo</button>
+          ${isPaid ? `<button class="btn" id="lf-done" style="flex:1">Done</button>` : ''}
+        </div>
+      </div>
+    </div>`;
+
+  overlay.querySelector('#lf-close').onclick = close;
+  overlay.querySelector('#lf-done')?.addEventListener('click', close);
+  overlay.querySelector('#lf-counted')?.addEventListener('click', () => { showToast('Let go — no extra cost logged'); close(); });
+  overlay.querySelector('#lf-undo').onclick = async () => {
+    await db.friendLoans.update(loan.id, { isPaid: false, paidDate: null, writtenOff: false, writtenOffDate: null });
+    queueWrite('friendLoans', loan.id).catch(() => {});
+    showToast('Undone — back in outstanding');
+    close();
+  };
+  overlay.querySelector('#lf-log').onclick = () => {
+    overlay.remove();
+    onDone?.();
+    // Open the normal entry sheet pre-filled; it saves via the usual path.
+    if (isPaid) openEntry('income', { amount: amt, categoryId: 14, note: `${who} paid back${what}`, date: today() });
+    else openEntry('expense', { amount: -amt, categoryId: 28, note: `${who} – not repaid${what}`, date: today() });
+  };
 }
 
 function openLoanEditor(existing, onSaved) {
@@ -5480,6 +5545,7 @@ function openLoanEditor(existing, onSaved) {
           <label class="form-label">Note (optional)</label>
           <input class="form-input" type="text" id="lo-note" value="${(note || '').replace(/"/g, '&quot;')}" placeholder="e.g. Coldplay tickets" maxlength="200">
         </div>
+        ${existing && !existing.isPaid && !existing.writtenOff ? `<button class="btn btn-full" id="lo-letgo" style="margin-bottom:8px">Let it go – no longer expecting it back</button>` : ''}
         ${existing ? `<button class="btn btn-danger btn-full" id="lo-del" style="margin-bottom:8px">Delete</button>` : ''}
         <button class="btn btn-primary btn-full" id="lo-save">Save</button>
       </div>
@@ -5506,6 +5572,15 @@ function openLoanEditor(existing, onSaved) {
     showToast(existing ? 'Loan updated' : 'Loan logged');
     onSaved?.();
   };
+
+  overlay.querySelector('#lo-letgo')?.addEventListener('click', async () => {
+    await db.friendLoans.update(existing.id, { writtenOff: true, writtenOffDate: today() });
+    queueWrite('friendLoans', existing.id).catch(() => {});
+    overlay.remove();
+    onSaved?.();
+    const loan = await db.friendLoans.get(existing.id);
+    if (loan) openLoanFollowUp(loan, 'writeoff', onSaved);
+  });
 
   overlay.querySelector('#lo-del')?.addEventListener('click', async () => {
     if (!confirm('Delete this loan?')) return;
@@ -7430,7 +7505,7 @@ async function renderSettings() {
         </div>
       </div>
       ${syncSection}
-      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 26 Nov 2026 at 08:12 GMT (v103)</div>
+      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 27 Nov 2026 at 14:15 GMT (v104)</div>
     </div>
   `;
   viewContainer.querySelector('#savings-target-row').onclick = () => openSavingsSheet();
