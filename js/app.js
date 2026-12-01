@@ -2911,10 +2911,29 @@ function nearestEvenMonthFirst() {
   return `${y}-${String(m).padStart(2, '0')}-01`;
 }
 
+// opts.combine adds a second button for building the value up in steps:
+//   'sum'             — "Add another card": keeps a running total of each amount
+//                       entered; Confirm saves the total (e.g. several credit cards).
+//   'subtractPayment' — "Payment not yet taken": the amount entered becomes the
+//                       balance, then the next amount is a payment that reduces it
+//                       (towards zero, so it works for a negative mortgage balance).
 function openAmountPad(title, initialValue, onConfirm, opts = {}) {
-  const { prefix = '£', suffix = '', noNegative = false, decimals = 2 } = opts;
+  const { prefix = '£', suffix = '', noNegative = false, decimals = 2, combine = null } = opts;
   let pence = Math.round(Math.abs(initialValue) * Math.pow(10, decimals));
   let negative = !noNegative && initialValue < 0;
+  const scale = Math.pow(10, decimals);
+  const current = () => (negative ? -(pence / scale) : pence / scale);
+  const fmtVal = v => (v < 0 ? '-' : '') + prefix + Math.abs(v).toLocaleString('en-GB', { minimumFractionDigits: decimals, maximumFractionDigits: decimals }) + suffix;
+  const sumParts = [];   // 'sum' mode: amounts already added
+  let baseBalance = null; // 'subtractPayment' mode: the balance before the payment
+  const runningText = () => {
+    if (combine === 'sum' && sumParts.length) {
+      const tot = sumParts.reduce((a, b) => a + b, 0);
+      return `${sumParts.length} card${sumParts.length > 1 ? 's' : ''} so far: ${fmtVal(tot)} — enter the next, or Confirm`;
+    }
+    if (combine === 'subtractPayment' && baseBalance !== null) return `Balance ${fmtVal(baseBalance)} — enter the payment to take off`;
+    return '';
+  };
 
   const overlay = document.createElement('div');
   overlay.className = 'sheet-overlay';
@@ -2926,12 +2945,15 @@ function openAmountPad(title, initialValue, onConfirm, opts = {}) {
     const displayVal = (negative ? '-' : '') + prefix + formatted + suffix;
     overlay.querySelector('#ap-display').textContent = displayVal;
     overlay.querySelector('#ap-display').style.color = negative ? 'var(--coral)' : 'var(--text)';
+    const run = overlay.querySelector('#ap-running');
+    if (run) { const t = runningText(); run.textContent = t; run.style.display = t ? '' : 'none'; }
   };
   overlay.innerHTML = `
     <div class="sheet">
       <div class="sheet-handle"></div>
       <div class="sheet-header"><span class="sheet-title">${title}</span><button class="sheet-close" id="ap-close">✕</button></div>
       <div class="sheet-body">
+        ${combine ? `<div id="ap-running" style="display:none;padding:8px 20px 0;font-size:13px;color:var(--text-2)"></div>` : ''}
         <div class="entry-amount-display" id="ap-display" style="font-size:32px;padding:12px 20px">${prefix}0${suffix}</div>
         ${noNegative ? '' : `<div style="padding:0 16px 6px">
           <button id="ap-neg-toggle" style="font-size:12px;padding:4px 12px;border-radius:20px;border:1.5px solid var(--border);background:transparent;color:var(--text-2);cursor:pointer">+/− toggle</button>
@@ -2939,7 +2961,11 @@ function openAmountPad(title, initialValue, onConfirm, opts = {}) {
         <div class="numpad">
           ${['1','2','3','4','5','6','7','8','9','.','0','⌫'].map(k => `<button class="numpad-key ${k==='⌫'?'delete':''}" data-key="${k}">${k}</button>`).join('')}
         </div>
-        <div style="padding:8px 16px 20px"><button class="btn btn-primary btn-full" id="ap-confirm">✓ Confirm</button></div>
+        <div style="padding:8px 16px 20px;display:flex;gap:8px">
+          ${combine === 'sum' ? `<button class="btn" id="ap-combine" style="flex:1">＋ Add another card</button>` : ''}
+          ${combine === 'subtractPayment' ? `<button class="btn" id="ap-combine" style="flex:1">− Payment not yet taken</button>` : ''}
+          <button class="btn btn-primary" id="ap-confirm" style="flex:1">✓ Confirm</button>
+        </div>
       </div>
     </div>
   `;
@@ -2958,10 +2984,27 @@ function openAmountPad(title, initialValue, onConfirm, opts = {}) {
       render();
     });
   });
+  overlay.querySelector('#ap-combine')?.addEventListener('click', e => {
+    if (combine === 'sum') {
+      sumParts.push(current());
+      pence = 0;                     // keep the sign: the next card is usually a debt too
+    } else {
+      baseBalance = current();
+      pence = 0; negative = false;   // the payment is entered as a positive amount
+      e.currentTarget.style.display = 'none';
+      const tg = overlay.querySelector('#ap-neg-toggle'); if (tg) tg.style.display = 'none';
+    }
+    render();
+  });
   overlay.querySelector('#ap-confirm').onclick = () => {
     overlay.remove();
-    const scale = Math.pow(10, decimals);
-    onConfirm(negative ? -(pence / scale) : pence / scale);
+    let result = current();
+    if (combine === 'sum') result = sumParts.reduce((a, b) => a + b, 0) + result;
+    if (combine === 'subtractPayment' && baseBalance !== null) {
+      const pay = Math.abs(result);
+      result = Math.sign(baseBalance || 1) * Math.max(0, Math.abs(baseBalance) - pay);
+    }
+    onConfirm(Math.round(result * scale) / scale);
   };
 }
 
@@ -3430,10 +3473,14 @@ async function openWealthSnapshotEditor(existingDate) {
         const accId = Number(row.dataset.accId);
         const curVal = amountsByAccId[accId] ?? 0;
         const acc = editedAccounts.find(a => a.id === accId);
+        // Credit cards: add several cards together. Mortgage: take off a monthly
+        // payment that hasn't come out of the balance yet.
+        const combine = acc?.type === 'credit' ? 'sum'
+          : (acc && reconcileTypeForAccount(acc) === 'mortgage') ? 'subtractPayment' : null;
         openAmountPad(acc?.name ?? 'Amount', curVal, val => {
           amountsByAccId[accId] = val;
           buildContent();
-        });
+        }, { combine });
       });
     });
 
@@ -7505,7 +7552,7 @@ async function renderSettings() {
         </div>
       </div>
       ${syncSection}
-      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 27 Nov 2026 at 14:15 GMT (v104)</div>
+      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 1 Dec 2026 at 08:19 GMT (v105)</div>
     </div>
   `;
   viewContainer.querySelector('#savings-target-row').onclick = () => openSavingsSheet();
