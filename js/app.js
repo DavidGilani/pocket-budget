@@ -4283,17 +4283,25 @@ function drawMortgageChart(canvas, p) {
   if (idx[curKey] != null) actualData[idx[curKey]] = p.currentPrincipal;
 
   const MON = ['', 'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  const dispLabels = labels.map(k => {
-    const [yy, mm] = k.split('-');
-    // Show label at Jan of each year and at the very first month
-    return (mm === '01' || k === HIST_START) ? `${MON[+mm]} ${yy.slice(2)}` : '';
-  });
+  const fullLabels = labels.map(k => { const [yy, mm] = k.split('-'); return `${MON[+mm]} ${yy.slice(2)}`; });
+  // Tick labels thin out to suit the zoom: Jan only when showing years, then
+  // quarterly, then every month once zoomed in close (see pinch zoom below).
+  const tickLabel = function (value) {
+    const k = labels[value];
+    if (!k) return '';
+    const span = (this.max ?? labels.length - 1) - (this.min ?? 0);
+    const mm = +k.slice(5, 7);
+    const show = span > 48 ? (mm === 1 || k === HIST_START)
+      : span > 18 ? (mm % 3 === 1)
+      : true;
+    return show ? fullLabels[value] : '';
+  };
 
   if (canvas._chart) canvas._chart.destroy();
   canvas._chart = new Chart(canvas.getContext('2d'), {
     type: 'line',
     data: {
-      labels: dispLabels,
+      labels: fullLabels,
       datasets: [
         { label: 'With overpayment', data: withData, borderColor: '#43a047', backgroundColor: 'rgba(67,160,71,0.08)', borderWidth: 2, fill: true, tension: 0.2, pointRadius: 0, spanGaps: true },
         { label: 'Standard only', data: withoutData, borderColor: '#e53935', borderDash: [5, 4], borderWidth: 1.5, fill: false, tension: 0.2, pointRadius: 0, spanGaps: true },
@@ -4304,10 +4312,77 @@ function drawMortgageChart(canvas, p) {
       responsive: true, maintainAspectRatio: false,
       plugins: { legend: { display: true, position: 'top', labels: { font: { size: 10 }, boxWidth: 10, padding: 8 } } },
       scales: {
-        x: { grid: { display: false }, ticks: { maxRotation: 90, minRotation: 90, font: { size: 9 }, autoSkip: false } },
+        x: { grid: { display: false }, ticks: { maxRotation: 90, minRotation: 90, font: { size: 9 }, autoSkip: false, callback: tickLabel } },
         y: { grid: { color: 'rgba(0,0,0,0.06)' }, ticks: { font: { size: 10 }, callback: v => Math.abs(v) >= 1000 ? `£${(v / 1000).toFixed(0)}k` : `£${v.toFixed(0)}` } },
       },
     },
+  });
+  enablePinchZoom(canvas, canvas._chart, labels.length);
+}
+
+// Pinch-to-zoom for a Chart.js chart with a category x-axis:
+//   two fingers pinch → zoom the dates around the pinch point;
+//   one finger drag   → pan left/right while zoomed in;
+//   double-tap        → back to the full view.
+// Vertical one-finger swipes still scroll the page. The y-axis rescales to
+// the visible range.
+function enablePinchZoom(canvas, chart, total) {
+  const last = total - 1;
+  const MIN_SPAN = 6;               // never zoom in closer than ~6 months
+  let min = 0, max = last, start = null, lastTap = 0;
+  canvas.style.touchAction = 'pan-y';
+  const apply = () => {
+    const zoomed = max - min < last;
+    chart.options.scales.x.min = zoomed ? min : undefined;
+    chart.options.scales.x.max = zoomed ? max : undefined;
+    chart.update('none');
+  };
+  // Fractional x-axis index under a screen x position.
+  const indexAt = clientX => {
+    const r = canvas.getBoundingClientRect(), a = chart.chartArea;
+    const f = Math.min(1, Math.max(0, (clientX - r.left - a.left) / ((a.right - a.left) || 1)));
+    return min + f * (max - min);
+  };
+  canvas.addEventListener('touchstart', e => {
+    if (e.touches.length === 2) {
+      const [t1, t2] = e.touches;
+      start = { mode: 'pinch', dist: Math.abs(t1.clientX - t2.clientX) || 1, min, max, mid: indexAt((t1.clientX + t2.clientX) / 2) };
+    } else if (e.touches.length === 1 && max - min < last) {
+      start = { mode: 'pan', x: e.touches[0].clientX, y: e.touches[0].clientY, min, max };
+    }
+  }, { passive: true });
+  canvas.addEventListener('touchmove', e => {
+    if (!start) return;
+    const w = (chart.chartArea.right - chart.chartArea.left) || 1;
+    if (start.mode === 'pinch' && e.touches.length === 2) {
+      e.preventDefault();
+      const [t1, t2] = e.touches;
+      const dist = Math.abs(t1.clientX - t2.clientX) || 1;
+      const span = Math.max(MIN_SPAN, Math.min(last, (start.max - start.min) * start.dist / dist));
+      const frac = (start.mid - start.min) / ((start.max - start.min) || 1);
+      const lo = Math.max(0, Math.min(last - span, start.mid - frac * span));
+      min = Math.round(lo); max = Math.min(last, Math.round(lo + span));
+      apply();
+    } else if (start.mode === 'pan' && e.touches.length === 1) {
+      const dx = e.touches[0].clientX - start.x, dy = e.touches[0].clientY - start.y;
+      if (Math.abs(dx) < 6 || Math.abs(dy) > Math.abs(dx)) return;   // let vertical scrolls through
+      e.preventDefault();
+      const span = start.max - start.min;
+      const lo = Math.max(0, Math.min(last - span, start.min - dx / w * span));
+      min = Math.round(lo); max = min + span;
+      apply();
+    }
+  }, { passive: false });
+  canvas.addEventListener('touchend', e => {
+    if (e.touches.length === 0) {
+      const wasGesture = start?.mode === 'pinch';
+      start = null;
+      if (!wasGesture && e.changedTouches.length === 1) {
+        const now = Date.now();
+        if (now - lastTap < 300) { min = 0; max = last; apply(); lastTap = 0; return; }
+        lastTap = now;
+      }
+    }
   });
 }
 
@@ -7552,7 +7627,7 @@ async function renderSettings() {
         </div>
       </div>
       ${syncSection}
-      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 1 Dec 2026 at 08:19 GMT (v105)</div>
+      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 6 Dec 2026 at 12:08 GMT (v106)</div>
     </div>
   `;
   viewContainer.querySelector('#savings-target-row').onclick = () => openSavingsSheet();
