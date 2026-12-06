@@ -4137,6 +4137,21 @@ async function computeMortgageProjection() {
     clearLabel = c.toLocaleDateString('en-GB', { month: 'short', year: 'numeric' });
   }
 
+  // "Current pace" projection: what the overpayments actually logged since the
+  // new approach began (26 Jul 2026, or the equity baseline date if set)
+  // average out to per month, on top of the standard payment.
+  const paceStart = baseDateRaw || '2026-07-26';
+  const paceOverTotal = sortedOver.filter(o => o.date > paceStart)
+    .reduce((s, o) => s + (Number(o.myAmount) || 0) + (Number(o.richAmount) || 0), 0);
+  const paceMonths = Math.max(1, (new Date(t + 'T12:00:00') - new Date(paceStart + 'T12:00:00')) / (86400000 * 30.4375));
+  const paceOver = paceOverTotal / paceMonths;
+  const paceProj = amortiseMortgage(currentPrincipal, annualRate, standardMonthly, paceOver);
+  let paceClearLabel = null;
+  if (isFinite(paceProj.months)) {
+    paceClearLabel = new Date(now.getFullYear(), now.getMonth() + paceProj.months, 1)
+      .toLocaleDateString('en-GB', { month: 'short', year: 'numeric' });
+  }
+
   const totalMine = sortedOver.reduce((s, o) => s + (Number(o.myAmount) || 0), 0);
   const totalRich = sortedOver.reduce((s, o) => s + (Number(o.richAmount) || 0), 0);
   const totalOverpaid = totalMine + totalRich;
@@ -4238,6 +4253,7 @@ async function computeMortgageProjection() {
     anchorPrincipal, anchorDate, currentPrincipal,
     withOver, withoutOver, interestSaved,
     clearDate, clearLabel, monthsToClear,
+    paceStart, paceOver, paceProj, paceClearLabel,
     overpayments: sortedOver, totalMine, totalRich, totalOverpaid, actualInterestSaved, mSnaps, now, curKey,
     equity,
   };
@@ -4249,7 +4265,7 @@ function drawMortgageChart(canvas, p) {
   const curKey = p.curKey;
   const HIST_START = '2021-06'; // David took sole ownership Jun 2021
 
-  const maxLen = Math.max(p.withOver.series.length, p.withoutOver.series.length);
+  const maxLen = Math.max(p.withOver.series.length, p.withoutOver.series.length, p.paceProj.series.length);
   const cappedLen = Math.min(maxLen, 240);
   const futureKeys = [];
   let y = now.getFullYear(), m = now.getMonth() + 1;
@@ -4279,6 +4295,8 @@ function drawMortgageChart(canvas, p) {
   const actualData = labels.map(() => null);
   p.withOver.series.slice(0, cappedLen).forEach((v, i) => { const k = futureKeys[i]; if (idx[k] != null) withData[idx[k]] = v; });
   p.withoutOver.series.slice(0, cappedLen).forEach((v, i) => { const k = futureKeys[i]; if (idx[k] != null) withoutData[idx[k]] = v; });
+  const paceData = labels.map(() => null);
+  p.paceProj.series.slice(0, cappedLen).forEach((v, i) => { const k = futureKeys[i]; if (idx[k] != null) paceData[idx[k]] = v; });
   histPairs.forEach(x => { if (idx[x.key] != null) actualData[idx[x.key]] = x.bal; });
   if (idx[curKey] != null) actualData[idx[curKey]] = p.currentPrincipal;
 
@@ -4303,7 +4321,8 @@ function drawMortgageChart(canvas, p) {
     data: {
       labels: fullLabels,
       datasets: [
-        { label: 'With overpayment', data: withData, borderColor: '#43a047', backgroundColor: 'rgba(67,160,71,0.08)', borderWidth: 2, fill: true, tension: 0.2, pointRadius: 0, spanGaps: true },
+        { label: 'Planned mortgage free', data: withData, borderColor: '#43a047', backgroundColor: 'rgba(67,160,71,0.08)', borderWidth: 2, fill: true, tension: 0.2, pointRadius: 0, spanGaps: true },
+        { label: 'Current pace', data: paceData, borderColor: '#1a73e8', borderWidth: 2, fill: false, tension: 0.2, pointRadius: 0, spanGaps: true },
         { label: 'Standard only', data: withoutData, borderColor: '#e53935', borderDash: [5, 4], borderWidth: 1.5, fill: false, tension: 0.2, pointRadius: 0, spanGaps: true },
         { label: 'Actual', data: actualData, borderColor: '#ff9800', backgroundColor: '#ff9800', borderWidth: 0, showLine: false, pointRadius: 3 },
       ],
@@ -4484,8 +4503,12 @@ async function renderMortgageFree() {
         <div style="font-size:12px;color:var(--text-2);text-transform:uppercase;letter-spacing:.05em">Estimated balance remaining</div>
         <div style="font-size:32px;font-weight:800">${fmt(p.currentPrincipal)}</div>
         ${p.clearLabel
-          ? `<div style="font-size:13px;color:#43a047;margin-top:2px">Projected mortgage-free ${p.clearLabel} · ${p.monthsToClear} months</div>`
+          ? `<div style="font-size:13px;color:#43a047;margin-top:2px">Planned mortgage free ${p.clearLabel} · ${p.monthsToClear} months</div>`
           : `<div style="font-size:13px;color:#e53935;margin-top:2px">Payments don't currently cover the interest</div>`}
+        ${p.paceClearLabel
+          ? `<div style="font-size:13px;color:#1a73e8;margin-top:2px">At current pace ${p.paceClearLabel} · ${p.paceProj.months} months</div>
+             <div style="font-size:11px;color:var(--text-2);margin-top:2px">Current pace: standard payment + ${fmt(p.paceOver)}/mo average overpayment since ${fmtDate(p.paceStart)}</div>`
+          : ''}
       </div>
       <div class="chart-wrap" style="height:210px;margin:4px 12px"><canvas id="mf-chart"></canvas></div>
       <div style="padding:10px 16px 2px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--text-2)">Projected savings</div>
@@ -7627,7 +7650,7 @@ async function renderSettings() {
         </div>
       </div>
       ${syncSection}
-      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 6 Dec 2026 at 12:08 GMT (v106)</div>
+      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 6 Dec 2026 at 12:27 GMT (v107)</div>
     </div>
   `;
   viewContainer.querySelector('#savings-target-row').onclick = () => openSavingsSheet();
