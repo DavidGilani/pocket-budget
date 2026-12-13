@@ -170,13 +170,86 @@ function bankMetaRef() {
   return doc(firestore, 'users', auth.currentUser.uid, 'meta', 'bankConnection');
 }
 
+// Bank connection status. Each connected bank has its own meta doc
+// ('bankConnection' = Lloyds, 'bankConnection_<bank>' = others). Returns the
+// Lloyds doc's fields (which hold the shared import cutoff) plus a summary of
+// every connection: needsReconsent if ANY bank's consent has expired (with
+// their names in reconsentLabels), and the most recent lastSyncAt.
 export async function getBankMeta() {
   if (!auth.currentUser) return null;
   try {
     const snap = await getDocs(query(collection(firestore, 'users', auth.currentUser.uid, 'meta')));
-    const row = snap.docs.find(d => d.id === 'bankConnection');
-    return row ? row.data() : null;
+    const conns = snap.docs.filter(d => d.id === 'bankConnection' || d.id.startsWith('bankConnection_'))
+      .map(d => ({ id: d.id, ...d.data() }));
+    if (!conns.length) return null;
+    const main = conns.find(c => c.id === 'bankConnection') || {};
+    const expired = conns.filter(c => c.needsReconsent);
+    const lastSyncAt = conns.map(c => c.lastSyncAt).filter(Boolean).sort().pop() || null;
+    return {
+      ...main,
+      connections: conns.map(({ id, label, needsReconsent, lastSyncAt }) => ({ id, label: label || (id === 'bankConnection' ? 'Lloyds credit card' : id), needsReconsent: !!needsReconsent, lastSyncAt })),
+      needsReconsent: expired.length > 0,
+      reconsentLabels: expired.map(c => c.label || (c.id === 'bankConnection' ? 'Lloyds credit card' : c.id)),
+      lastSyncAt,
+    };
   } catch { return null; }
+}
+
+// Current-account items auto-skipped in the last `days` days (they're stored as
+// ignored with an `autoSkip` reason), newest first — so the review screen can
+// show what was skipped and why.
+export async function recentAutoSkips(days = 14) {
+  if (!auth.currentUser) return [];
+  const since = new Date(Date.now() - days * 86400000).toISOString();
+  try {
+    const snap = await getDocs(query(importQueueRef(), where('status', '==', 'ignored')));
+    return snap.docs.map(d => ({ id: d.id, ...d.data() }))
+      .filter(r => r.autoSkip && (r.actionedAt || '') >= since)
+      .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+  } catch { return []; }
+}
+
+// ── Current-account money the app already knows about ────────────────────────
+// A current account carries a lot of money that's already in the budget in
+// another form: paying off the credit card (whose spend is imported directly),
+// moving money between your own accounts, salary and bills that are set up as
+// recurring income/expenses, mortgage overpayments and logged transfers.
+// Importing those would double count, so they're skipped automatically and only
+// genuinely one-off current-account spend/income comes through for review.
+async function loadKnownMoney() {
+  const [recExp, recInc, overpay, transfers] = await Promise.all([
+    db.recurringExpenses.toArray(), db.recurringIncome.toArray(),
+    db.mortgageOverpayments.toArray(), db.accountTransfers.toArray(),
+  ]);
+  return { recExp, recInc, overpay, transfers };
+}
+
+const activeOn = (r, d) => r.isActive !== false && (!r.startDate || r.startDate <= d)
+  && (!r.endDate || r.endDate === '4001-01-01' || r.endDate >= d);
+
+export function knownMoneyReason(item, known) {
+  if (item.accountKind !== 'account') return null;   // card spend is always reviewed
+  const amt = Math.abs(Number(item.amount) || 0);
+  const isDebit = deriveIsDebit(item);
+  const d = item.date || '';
+  const desc = String(item.description || '') + ' ' + String(item.merchant || '');
+  const near = (a, days) => a && d && Math.abs((new Date(a + 'T12:00:00') - new Date(d + 'T12:00:00')) / 86400000) <= days;
+  const same = (x, tol = 0.01) => Math.abs((Number(x) || 0) - amt) <= tol;
+
+  if (String(item.bankCategory || '').toUpperCase() === 'TRANSFER') return 'transfer between your accounts';
+  if (isDebit && (/lloyds/i.test(desc) || /cre?di?t\s*card|card\s*(pmt|payment|repayment)/i.test(desc))) return 'credit card repayment';
+  if (isDebit) {
+    const r = known.recExp.find(r => activeOn(r, d) && (same(r.amount)
+      || (r.isShared && same((Number(r.amount) || 0) * (r.sharePercent ?? 50) / 100))));
+    if (r) return `recurring expense: ${r.description || ''}`.trim();
+    if (known.overpay.some(o => same(o.myAmount) && near(o.date, 7))) return 'mortgage overpayment';
+  } else {
+    // Salary etc. can vary a little month to month: allow 2%.
+    const r = known.recInc.find(r => activeOn(r, d) && same(r.amount, Math.max(0.01, Math.abs(Number(r.amount) || 0) * 0.02)));
+    if (r) return `recurring income: ${r.description || ''}`.trim();
+  }
+  if (known.transfers.some(t => same(t.amount) && near(t.date, 3))) return 'logged transfer';
+  return null;
 }
 
 // Set the go-live cutoff (transactions on/before this date are never imported).
@@ -288,9 +361,23 @@ export async function fetchReviewable() {
       return !ignoreRules.some(r => r.token && norm.includes(r.token));
     });
   }
+  // Current-account items the budget already knows about (card repayments,
+  // own-account transfers, recurring bills/income, overpayments): auto-ignore,
+  // recording why, so they never need reviewing.
+  let autoSkipped = 0;
+  if (items.some(i => i.accountKind === 'account')) {
+    const known = await loadKnownMoney();
+    items = items.filter(i => {
+      const why = knownMoneyReason(i, known);
+      if (!why) return true;
+      markImport(i.id, 'ignored', { autoSkip: why });
+      autoSkipped++;
+      return false;
+    });
+  }
   // `hidden` reflects only pre-cutoff rows (used for the "older transactions
   // hidden" note); ignored/settled rows are silently dropped.
-  return { meta, cutoff, items, hidden: pending.length - afterCutoff.length };
+  return { meta, cutoff, items, autoSkipped, hidden: pending.length - afterCutoff.length };
 }
 
 // Mark a queue row as imported (used when a distribution is created from an

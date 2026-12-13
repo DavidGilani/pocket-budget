@@ -8,7 +8,12 @@
 // Triggered manually from the GitHub Actions "Bank connect" workflow, which
 // passes the code as the CODE env var.
 
-import { tokenRequest, userRef, TL } from './lib.mjs';
+import { tokenRequest, userRef, TL, CONNECTIONS } from './lib.mjs';
+
+// Which bank this consent is for (the workflow's "bank" choice).
+const bankKey = (process.env.BANK || 'lloyds').toLowerCase();
+const CONN = CONNECTIONS[bankKey];
+if (!CONN) { console.error(`Unknown bank "${bankKey}". Use one of: ${Object.keys(CONNECTIONS).join(', ')}`); process.exit(1); }
 
 const code = (process.env.CODE || '').trim();
 if (!code) { console.error('No CODE provided.'); process.exit(1); }
@@ -29,7 +34,7 @@ if (!tok.refresh_token) {
 // manually before go-live gets duplicated. Set once, on first connect, and
 // preserved across later reconnects (don't move the cutoff backwards/forwards
 // under the user).
-const connRef = userRef().collection('meta').doc('bankConnection');
+const connRef = userRef().collection('meta').doc(CONN.doc);
 const existing = await connRef.get();
 const cutoff = existing.exists && existing.data().importCutoffDate
   ? existing.data().importCutoffDate
@@ -38,11 +43,13 @@ const cutoff = existing.exists && existing.data().importCutoffDate
 await connRef.set({
   refreshToken: tok.refresh_token,
   env: TL.env,
+  bank: bankKey,
+  label: CONN.label,
   connectedAt: new Date().toISOString(),
   importCutoffDate: cutoff,
   needsReconsent: false,
   lastError: null,
 }, { merge: true });
 
-console.log(`Bank connected (${TL.env}). Refresh token stored securely in Firestore.`);
+console.log(`${CONN.label} connected (${TL.env}). Refresh token stored securely in Firestore. Importing from ${cutoff}.`);
 console.log('You can now run "Bank sync" to pull transactions.');

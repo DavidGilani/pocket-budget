@@ -5,7 +5,7 @@ import { fmt, fmtDate, fmtDateShort, dayName, today, isoDate, addDays, diffDays,
 import { calcRollingBalance, calcProjectedBalances, getCurrentCycle, getCycleForDate, calcDailyAllowance, getCycleBreakdown, generateDistributionChildren, getSavingsTarget } from './engine.js';
 import { signInWithGoogle, handleRedirectResult, signOutUser, auth } from './firebase.js';
 import { initSync, queueWrite, queueDelete, syncState, onSync, pullFromFirestore, uploadAllToFirestore, flushSyncQueue, getPendingSyncCount, downloadAllFromCloud, getCloudCounts, pingFirestore, getLastUploadReport } from './sync.js';
-import { fetchReviewable, proposeForItem, confirmImport, ignoreImport, loadLearnedRules, upsertLearnedRule, processAutoAccepts, isAutoAcceptOn, setImportCutoff, findPossibleDuplicate, requestBankPullNow, addIgnoreRule, fingerprintFor, markImported, spendDateFor } from './bankimport.js';
+import { fetchReviewable, proposeForItem, confirmImport, ignoreImport, loadLearnedRules, upsertLearnedRule, processAutoAccepts, isAutoAcceptOn, setImportCutoff, findPossibleDuplicate, requestBankPullNow, addIgnoreRule, fingerprintFor, markImported, spendDateFor, recentAutoSkips } from './bankimport.js';
 
 const state = {
   view: 'balance',
@@ -361,7 +361,7 @@ async function populateBalanceReviewStack() {
   if (meta?.needsReconsent) {
     host.style.pointerEvents = 'auto';
     host.innerHTML = `<div style="background:#fff3e0;color:#e65100;border-radius:14px;box-shadow:0 4px 18px rgba(0,0,0,.16);padding:12px 14px;font-size:13px;line-height:1.4">
-      ⚠️ <b>Bank connection expired</b> — card spend isn't syncing. Approve Lloyds again via your TrueLayer link, then run “Bank connect” in GitHub Actions with the new code.</div>`;
+      ⚠️ <b>${(meta.reconsentLabels || ['Bank']).join(' & ')} connection expired</b> — it isn't syncing. Approve it again via your TrueLayer link, then run “Bank connect” in GitHub Actions (choosing that bank) with the new code.</div>`;
     return;
   }
   if (!items.length) { host.innerHTML = ''; return; }
@@ -7627,7 +7627,7 @@ async function renderSettings() {
           <div class="settings-row" id="nav-household-bills"><span class="settings-row-icon">🏠</span><span class="settings-row-label">Household bills (Rich)</span><span class="settings-row-chevron">›</span></div>
           <div class="settings-row" id="nav-money-owed"><span class="settings-row-icon">💸</span><span class="settings-row-label">Money friends owe</span><span class="settings-row-chevron">›</span></div>
           <div class="settings-row" id="nav-trip-split"><span class="settings-row-icon">🧳</span><span class="settings-row-label">Trip splitter</span><span class="settings-row-chevron">›</span></div>
-          <div class="settings-row" id="nav-bank-import"><span class="settings-row-icon">💳</span><span class="settings-row-label">Card transactions</span><span id="bank-import-badge" style="margin-left:auto"></span><span class="settings-row-chevron">›</span></div>
+          <div class="settings-row" id="nav-bank-import"><span class="settings-row-icon">💳</span><span class="settings-row-label">Bank transactions</span><span id="bank-import-badge" style="margin-left:auto"></span><span class="settings-row-chevron">›</span></div>
         </div>
       </div>
       <div class="settings-section">
@@ -7657,7 +7657,7 @@ async function renderSettings() {
         </div>
       </div>
       ${syncSection}
-      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 13 Dec 2026 at 13:04 GMT (v108)</div>
+      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 13 Dec 2026 at 13:22 GMT (v109)</div>
     </div>
   `;
   viewContainer.querySelector('#savings-target-row').onclick = () => openSavingsSheet();
@@ -7825,13 +7825,13 @@ async function processBankImportsBackground() {
   }
 }
 
-// Review inbox for imported Lloyds card transactions.
+// Review inbox for imported bank transactions (Lloyds card, Nationwide current account).
 async function renderBankImport() {
   const back = `<button class="icon-btn" onclick="window.app.goBack()"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="15 18 9 12 15 6"/></svg></button>`;
-  const header = `<div class="screen-header">${back}<span class="screen-title">Card transactions</span><div style="width:34px"></div></div>`;
+  const header = `<div class="screen-header">${back}<span class="screen-title">Bank transactions</span><div style="width:34px"></div></div>`;
 
   if (!auth.currentUser) {
-    viewContainer.innerHTML = `<div class="settings-screen">${header}<div class="empty-state"><div class="empty-icon">🔒</div><div class="empty-text">Sign in (Settings) to see synced card transactions.</div></div></div>`;
+    viewContainer.innerHTML = `<div class="settings-screen">${header}<div class="empty-state"><div class="empty-icon">🔒</div><div class="empty-text">Sign in (Settings) to see synced bank transactions.</div></div></div>`;
     return;
   }
 
@@ -7842,6 +7842,7 @@ async function renderBankImport() {
     await processAutoAccepts(pending, learned, cutoff);
     ({ items: pending, hidden: hiddenPreCutoff } = await fetchReviewable());
   }
+  const skipped = await recentAutoSkips(14);
 
   const allCats = await db.categories.toArray();
   const catMap = Object.fromEntries(allCats.map(c => [c.id, c]));
@@ -7855,9 +7856,11 @@ async function renderBankImport() {
   viewContainer.innerHTML = `
     <div class="settings-screen">
       ${header}
-      ${meta?.needsReconsent ? `<div style="margin:8px 12px;padding:12px;border-radius:10px;background:#fff3e0;color:#e65100;font-size:13px">⚠️ Bank connection expired. Re-run the “Bank connect” step in GitHub Actions to resume automatic imports.</div>` : ''}
+      ${meta?.needsReconsent ? `<div style="margin:8px 12px;padding:12px;border-radius:10px;background:#fff3e0;color:#e65100;font-size:13px">⚠️ ${(meta.reconsentLabels || ['Bank']).join(' & ')} connection expired. Approve it again via your TrueLayer link, then run “Bank connect” in GitHub Actions (choosing that bank) to resume automatic imports.</div>` : ''}
       <div style="display:flex;align-items:center;gap:8px;padding:10px 16px 2px">
-        <div style="color:var(--text-2);font-size:12px;flex:1">${meta?.lastSyncAt ? `Last checked ${new Date(meta.lastSyncAt).toLocaleString('en-GB', { timeZone: 'Europe/London', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}` : 'Not synced yet'}</div>
+        <div style="color:var(--text-2);font-size:12px;flex:1">${meta?.connections?.length > 1
+          ? meta.connections.map(c => `${String(c.label).split(' ')[0]}: ${c.lastSyncAt ? new Date(c.lastSyncAt).toLocaleString('en-GB', { timeZone: 'Europe/London', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'not synced yet'}`).join(' · ')
+          : meta?.lastSyncAt ? `Last checked ${new Date(meta.lastSyncAt).toLocaleString('en-GB', { timeZone: 'Europe/London', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}` : 'Not synced yet'}</div>
         <button id="bi-refresh" style="font-size:12px;padding:5px 12px;border-radius:16px;border:1.5px solid var(--border);background:transparent;color:var(--text);cursor:pointer">↻ Refresh</button>
         ${pullUrl ? `<button id="bi-pull" style="font-size:12px;padding:5px 12px;border-radius:16px;border:none;background:var(--primary,#1a73e8);color:#fff;cursor:pointer;font-weight:600">⚡ Pull from bank now</button>` : ''}
       </div>
@@ -7878,6 +7881,10 @@ async function renderBankImport() {
         </div>
         <div style="padding:0 16px 10px;font-size:12px;color:var(--text-2);line-height:1.4">Only spend after the “import from” date is shown, so nothing you logged manually before then is duplicated. When auto-accept is on, recognised merchants are added automatically; new or ambiguous ones (like Amazon) wait here.</div>
       </div>
+      ${skipped.length ? `<details style="padding:2px 16px 6px;font-size:12px;color:var(--text-2)">
+        <summary style="cursor:pointer">${skipped.length} current-account item${skipped.length === 1 ? '' : 's'} skipped automatically in the last 2 weeks (already in your budget)</summary>
+        ${skipped.map(r => `<div style="padding:3px 0">${fmtDate(r.date)} · ${fmt(Math.abs(Number(r.amount) || 0))} · ${String(r.description || '').replace(/</g, '&lt;')} — <i>${String(r.autoSkip).replace(/</g, '&lt;')}</i></div>`).join('')}
+      </details>` : ''}
       ${hiddenPreCutoff > 0 ? `<div style="padding:2px 16px 6px;font-size:12px;color:var(--text-2)">${hiddenPreCutoff} older transaction${hiddenPreCutoff === 1 ? '' : 's'} hidden (before the import date). They'll be cleared automatically on the next sync.</div>` : ''}
       ${rows.length
         ? `<div style="padding:10px 16px 2px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--text-2)">${rows.length} to review</div>${cardHtml}`
@@ -7966,7 +7973,7 @@ function bankReviewCardHTML({ item, p, i, dup }, catMap) {
       </div>
       ${item.bankStatus === 'pending' ? `<div style="font-size:12px;color:var(--text-2);margin-top:4px">Still settling at the bank — the amount may change slightly; it's updated automatically once it posts.</div>` : ''}
       ${dup ? `<div style="font-size:12px;color:#e65100;margin-top:4px">⚠️ Looks like a transaction you already logged — check before confirming.</div>` : ''}
-      <div style="font-size:11px;color:var(--text-2);margin:2px 0 8px;word-break:break-word">${String(item.description || '').replace(/</g, '&lt;')}</div>
+      <div style="font-size:11px;color:var(--text-2);margin:2px 0 8px;word-break:break-word">${item.accountKind === 'account' ? `<span style="font-weight:700;color:#7b1fa2">${String(item.accountLabel || 'Current account').split(' ')[0]}</span> · ` : ''}${String(item.description || '').replace(/</g, '&lt;')}</div>
       <input class="form-input bi-desc" data-idx="${i}" value="${String(st.desc).replace(/"/g, '&quot;')}" style="margin-bottom:8px">
       <div style="display:flex;gap:6px;margin-bottom:8px">
         <button class="bi-type" data-idx="${i}" data-type="expense" style="flex:1;padding:7px;border-radius:8px;border:1.5px solid var(--border);cursor:pointer;font-size:13px;${isCost ? 'background:#1a73e8;color:#fff;font-weight:600' : 'background:transparent;color:var(--text-2)'}">Cost</button>
@@ -8131,7 +8138,7 @@ async function openBankReviewSheet(onDone) {
   overlay.innerHTML = `
     <div class="sheet">
       <div class="sheet-handle"></div>
-      <div class="sheet-header"><span class="sheet-title">Card transactions to review</span><button class="sheet-close" id="brs-close">✕</button></div>
+      <div class="sheet-header"><span class="sheet-title">Transactions to review</span><button class="sheet-close" id="brs-close">✕</button></div>
       <div class="sheet-body" id="brs-body" style="padding:2px 0 20px;max-height:72vh;overflow-y:auto"></div>
     </div>`;
   overlay.querySelector('#brs-close').onclick = close;

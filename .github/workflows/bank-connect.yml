@@ -8,6 +8,11 @@ name: Bank connect (one-time / reconsent)
 on:
   workflow_dispatch:
     inputs:
+      bank:
+        description: "Which bank you just approved"
+        type: choice
+        options: [lloyds, nationwide]
+        default: lloyds
       code:
         description: "TrueLayer authorization code (the ?code=... value from the redirect URL)"
         required: true
@@ -33,4 +38,5 @@ jobs:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           FIREBASE_UID: ${{ secrets.FIREBASE_UID }}
           CODE: ${{ inputs.code }}
+          BANK: ${{ inputs.bank }}
         run: node connect.mjs

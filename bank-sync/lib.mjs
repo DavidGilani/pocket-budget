@@ -60,3 +60,12 @@ export async function tokenRequest(params) {
   }
   return JSON.parse(text);
 }
+
+// Bank connections (one TrueLayer consent each, each renewed every ~90 days).
+// Each is stored in its own users/<uid>/meta/<doc>. The Lloyds one keeps the
+// original doc name so existing data carries on working unchanged; queue ids
+// from other connections get a prefix so they can never collide.
+export const CONNECTIONS = {
+  lloyds:     { doc: 'bankConnection',            label: 'Lloyds credit card',        idPrefix: '' },
+  nationwide: { doc: 'bankConnection_nationwide', label: 'Nationwide current account', idPrefix: 'nw_' },
+};
