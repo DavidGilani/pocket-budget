@@ -20,10 +20,22 @@ if (!conn.exists || !conn.data().refreshToken) {
 }
 
 // 1. Refresh -> access token. TrueLayer may rotate the refresh token; persist it.
-const tok = await tokenRequest({
-  grant_type: 'refresh_token',
-  refresh_token: conn.data().refreshToken,
-});
+// An expired Open Banking consent (~every 90 days) shows up here as the refresh
+// token being refused ("invalid_grant"). Flag it so the app tells the user to
+// reconnect, rather than the sync just failing silently in GitHub.
+let tok;
+try {
+  tok = await tokenRequest({
+    grant_type: 'refresh_token',
+    refresh_token: conn.data().refreshToken,
+  });
+} catch (e) {
+  if (/invalid_grant/i.test(String(e.message))) {
+    await connDoc.set({ needsReconsent: true, lastError: 'invalid_grant', lastErrorAt: new Date().toISOString() }, { merge: true });
+    console.error('Bank consent has expired — reconnect via the "Bank connect" workflow.');
+  }
+  throw e;
+}
 const accessToken = tok.access_token;
 if (tok.refresh_token && tok.refresh_token !== conn.data().refreshToken) {
   await connDoc.set({ refreshToken: tok.refresh_token }, { merge: true });

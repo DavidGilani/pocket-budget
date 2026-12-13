@@ -356,7 +356,14 @@ async function renderBalance() {
 async function populateBalanceReviewStack() {
   const host = viewContainer.querySelector('#bal-review-host');
   if (!host) return;
-  const [{ items }, learned] = await Promise.all([fetchReviewable(), loadLearnedRules()]);
+  const [{ items, meta }, learned] = await Promise.all([fetchReviewable(), loadLearnedRules()]);
+  // Expired bank consent (every ~90 days): say so here, where it'll be seen.
+  if (meta?.needsReconsent) {
+    host.style.pointerEvents = 'auto';
+    host.innerHTML = `<div style="background:#fff3e0;color:#e65100;border-radius:14px;box-shadow:0 4px 18px rgba(0,0,0,.16);padding:12px 14px;font-size:13px;line-height:1.4">
+      ⚠️ <b>Bank connection expired</b> — card spend isn't syncing. Approve Lloyds again via your TrueLayer link, then run “Bank connect” in GitHub Actions with the new code.</div>`;
+    return;
+  }
   if (!items.length) { host.innerHTML = ''; return; }
 
   const allCats = await db.categories.toArray();
@@ -7650,7 +7657,7 @@ async function renderSettings() {
         </div>
       </div>
       ${syncSection}
-      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 6 Dec 2026 at 12:27 GMT (v107)</div>
+      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 13 Dec 2026 at 13:04 GMT (v108)</div>
     </div>
   `;
   viewContainer.querySelector('#savings-target-row').onclick = () => openSavingsSheet();
