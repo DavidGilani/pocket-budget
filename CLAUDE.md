@@ -35,7 +35,16 @@ across their date range so they don't distort any single day.
   - `js/firebase.js` — Firebase app/auth/Firestore init and re-exports.
   - `js/sync.js` — Firestore sync (see **Sync model** below).
   - `css/app.css` — all styles.
-  - `sw.js` — service worker (cache-first app shell + CDN).
+  - `js/bankimport.js` — bank-import rules engine and review-queue logic
+    (see **Bank import** below).
+  - `sw.js` — service worker: **network-first** for same-origin app files
+    (cache as offline fallback), cache-first for the version-pinned CDN libs.
+  - `bank-sync/` — server-side Open Banking importer run by GitHub Actions
+    (`connect.mjs`, `sync.mjs`, `lib.mjs`) plus the Cloudflare Worker
+    (`worker/worker.js`) that schedules syncs and backs the in-app ⚡ button.
+  - `.github/workflows/` — `bank-connect.yml`, `bank-sync.yml` (manual /
+    Worker-triggered only).
+  - `docs/` — detailed guides: `bank-import.md`, `mortgage-and-equity.md`.
   - `migrate/extract.py` — one-off local importer for legacy data (not in CI).
 - **Runtime deps via CDN** (cached by the SW): Dexie 3.2.4 and Chart.js 4.4.0.
   Charts use Chart.js; there is no hand-rolled SVG charting here.
@@ -105,6 +114,19 @@ once wiped real transactions on another device. Rules:
   restructure this without keeping the resume behaviour.
 - Any new table must be added to **both** `TABLES` and `UPLOAD_ORDER`.
 
+## Bank import (Open Banking) — read docs/bank-import.md
+Lloyds credit card and Nationwide current account transactions are pulled via
+TrueLayer by a GitHub Actions job, scheduled at 7am/1pm/6pm UK by a Cloudflare
+Worker, queued in Firestore (`users/<uid>/importQueue`) and reviewed in the app
+(Balance-page stack, Settings → Bank transactions). Each bank's consent expires
+every ~90 days and must be renewed via the **Bank connect** workflow.
+`docs/bank-import.md` has the full architecture, secrets (names only), renewal
+steps, how to add a bank, the de-duplication/auto-skip rules, troubleshooting
+and how to rebuild it from scratch. Never commit tokens, keys or transaction data.
+
+## Mortgage free / equity — read docs/mortgage-and-equity.md
+Projection lines (planned vs current pace) and Rich's equity-stake formula.
+
 ## Making changes / release checklist
 Push directly to `main`; GitHub Pages auto-deploys. On **every** push, without
 exception:
@@ -120,7 +142,8 @@ exception:
    on a fresh install). New Dexie object stores need a new `db.version(N)`.
 
 ## PWA update propagation (mobile vs desktop)
-The app is a cache-first PWA. A new SW installs, caches the new files, and
+The SW serves same-origin app files network-first (so an online device gets the
+latest code), but a new SW still has to install and take over: it caches the new files, and
 `skipWaiting()` + `clients.claim()` take over — but an already-open page keeps
 running old code until a reload after the new worker is in control. Desktop
 reloads naturally; an installed mobile PWA resumes frozen and rarely re-checks,
