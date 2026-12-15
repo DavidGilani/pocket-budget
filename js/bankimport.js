@@ -16,7 +16,7 @@
 
 import { db, getSetting } from './db.js';
 import { auth, firestore, collection, doc, getDocs, setDoc, query, where } from './firebase.js';
-import { queueWrite } from './sync.js';
+import { queueWrite, queueDelete } from './sync.js';
 
 // ── Seed rules ────────────────────────────────────────────────────────────────
 // `match` is tested (as a substring) against the normalised descriptor. Order
@@ -369,8 +369,7 @@ export async function fetchReviewable() {
   let items = afterCutoff.filter(i => !settled.has(i.id));
   if (ignoreRules.length) {
     items = items.filter(i => {
-      const norm = normaliseDescriptor(i.merchant || i.description || '');
-      return !ignoreRules.some(r => r.token && norm.includes(r.token));
+      return !ignoreRules.some(r => ignoreRuleMatches(r, i));
     });
   }
   // Current-account items the budget already knows about (card repayments,
@@ -443,9 +442,35 @@ export async function loadIgnoreRules() {
 }
 
 // Remember a merchant to always auto-ignore (future charges never surface).
-export async function addIgnoreRule(token, label) {
+// Default tolerance for an amount-limited ignore rule: regular payments such as
+// a monthly share of the bills vary a little month to month.
+export const IGNORE_AMOUNT_TOLERANCE_PCT = 10;
+
+// Does an ignore rule cover this queue item? Merchant must match; if the rule is
+// limited to an amount, the item must be within its tolerance.
+export function ignoreRuleMatches(r, item) {
+  if (!r.token) return false;
+  const norm = normaliseDescriptor(item.merchant || item.description || '');
+  if (!norm.includes(r.token)) return false;
+  if (r.amount == null) return true;
+  const amt = Math.abs(Number(item.amount) || 0);
+  const tol = Math.abs(r.amount) * (r.tolerancePct ?? IGNORE_AMOUNT_TOLERANCE_PCT) / 100;
+  return Math.abs(amt - Math.abs(r.amount)) <= tol + 0.005;
+}
+
+// Always ignore a merchant. With `amount`, only payments of about that amount
+// (± tolerance) are ignored — e.g. Rich's monthly bills payment — and other
+// amounts from them still come through. These are stored as their own rows so
+// the merchant's learned name/category is kept for everything else.
+export async function addIgnoreRule(token, label, amount = null) {
   if (!token) return;
-  const existing = await db.merchantRules.where('token').equals(token).first();
+  if (amount != null) {
+    const id = await db.merchantRules.add({ token, ignore: true, amount: Math.abs(amount),
+      tolerancePct: IGNORE_AMOUNT_TOLERANCE_PCT, name: label || '', createdAt: new Date().toISOString() });
+    queueWrite('merchantRules', id).catch(() => {});
+    return;
+  }
+  const existing = await db.merchantRules.where('token').equals(token).filter(r => r.amount == null).first();
   if (existing) {
     await db.merchantRules.update(existing.id, { ignore: true, name: label || existing.name });
     queueWrite('merchantRules', existing.id).catch(() => {});
@@ -455,9 +480,25 @@ export async function addIgnoreRule(token, label) {
   }
 }
 
+// Stop an ignore rule. An amount-limited rule is its own row, so it's deleted;
+// a merchant-wide rule may share its row with a learned name/category, so it's
+// just switched off (deleted only if it holds nothing else).
+export async function removeIgnoreRule(id) {
+  const r = await db.merchantRules.get(id);
+  if (!r) return;
+  if (r.amount == null && r.categoryId != null) {
+    await db.merchantRules.update(id, { ignore: false });
+    queueWrite('merchantRules', id).catch(() => {});
+  } else {
+    await db.merchantRules.delete(id);
+    queueDelete('merchantRules', id).catch(() => {});
+  }
+}
+
 export async function upsertLearnedRule(token, { name, categoryId }) {
   if (!token) return;
-  const existing = await db.merchantRules.where('token').equals(token).first();
+  // Skip amount-limited ignore rows: they're separate from the learned rule.
+  const existing = await db.merchantRules.where('token').equals(token).filter(r => r.amount == null).first();
   if (existing) {
     await db.merchantRules.update(existing.id, { name, categoryId, hits: (existing.hits || 0) + 1 });
     queueWrite('merchantRules', existing.id).catch(() => {});

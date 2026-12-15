@@ -179,7 +179,13 @@ Google's public keys, checks `aud`/`iss`/`exp`/email) before triggering GitHub.
   "Bus"**, any other TfL amount = "Tube".
 - `promptDetail` merchants (Amazon, PayPal, Apple…) always go to review.
 - Only **costs** teach rules (learning from a refund would mis-file future purchases).
-- "Always ignore this merchant" stores a `merchantRules` row with `ignore: true`.
+- "Always ignore" asks for a scope: **only payments of about this amount**
+  (±10%, stored as its own `merchantRules` row with `ignore: true, amount,
+  tolerancePct` — e.g. Rich's monthly bills payment, while his other payments
+  still come through as income) or **every payment** from that merchant
+  (`ignore: true`, no amount). Rules are listed under "Ignored merchants" on the
+  Bank transactions screen, where they can be removed or limited to an amount
+  (`ignoreRuleMatches`, `addIgnoreRule`, `removeIgnoreRule`).
 
 **Cost or income** — `deriveIsDebit()`: the bank's `transaction_type` is
 authoritative (DEBIT = cost, CREDIT = refund/income); amount sign only if missing.

@@ -5,7 +5,7 @@ import { fmt, fmtDate, fmtDateShort, dayName, today, isoDate, addDays, diffDays,
 import { calcRollingBalance, calcProjectedBalances, getCurrentCycle, getCycleForDate, calcDailyAllowance, getCycleBreakdown, generateDistributionChildren, getSavingsTarget } from './engine.js';
 import { signInWithGoogle, handleRedirectResult, signOutUser, auth } from './firebase.js';
 import { initSync, queueWrite, queueDelete, syncState, onSync, pullFromFirestore, uploadAllToFirestore, flushSyncQueue, getPendingSyncCount, downloadAllFromCloud, getCloudCounts, pingFirestore, getLastUploadReport } from './sync.js';
-import { fetchReviewable, proposeForItem, confirmImport, ignoreImport, loadLearnedRules, upsertLearnedRule, processAutoAccepts, isAutoAcceptOn, setImportCutoff, findPossibleDuplicate, requestBankPullNow, addIgnoreRule, fingerprintFor, markImported, spendDateFor, recentAutoSkips } from './bankimport.js';
+import { fetchReviewable, proposeForItem, confirmImport, ignoreImport, loadLearnedRules, upsertLearnedRule, processAutoAccepts, isAutoAcceptOn, setImportCutoff, findPossibleDuplicate, requestBankPullNow, addIgnoreRule, fingerprintFor, markImported, spendDateFor, recentAutoSkips, loadIgnoreRules, removeIgnoreRule, IGNORE_AMOUNT_TOLERANCE_PCT } from './bankimport.js';
 
 const state = {
   view: 'balance',
@@ -7659,7 +7659,7 @@ async function renderSettings() {
         </div>
       </div>
       ${syncSection}
-      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 15 Dec 2026 at 09:35 GMT (v111)</div>
+      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 15 Dec 2026 at 18:01 GMT (v112)</div>
     </div>
   `;
   viewContainer.querySelector('#savings-target-row').onclick = () => openSavingsSheet();
@@ -7845,6 +7845,7 @@ async function renderBankImport() {
     ({ items: pending, hidden: hiddenPreCutoff } = await fetchReviewable());
   }
   const skipped = await recentAutoSkips(14);
+  const ignoreRules = await loadIgnoreRules();
 
   const allCats = await db.categories.toArray();
   const catMap = Object.fromEntries(allCats.map(c => [c.id, c]));
@@ -7883,6 +7884,14 @@ async function renderBankImport() {
         </div>
         <div style="padding:0 16px 10px;font-size:12px;color:var(--text-2);line-height:1.4">Only spend after the “import from” date is shown, so nothing you logged manually before then is duplicated. When auto-accept is on, recognised merchants are added automatically; new or ambiguous ones (like Amazon) wait here.</div>
       </div>
+      ${ignoreRules.length ? `<details style="padding:2px 16px 6px;font-size:12px;color:var(--text-2)">
+        <summary style="cursor:pointer">Ignored merchants (${ignoreRules.length})</summary>
+        ${ignoreRules.map(r => `<div style="display:flex;align-items:center;gap:8px;padding:5px 0">
+          <span style="flex:1">${String(r.name || r.token).replace(/</g, '&lt;')} — ${r.amount != null ? `payments of about ${fmt(r.amount)} (±${r.tolerancePct ?? IGNORE_AMOUNT_TOLERANCE_PCT}%)` : 'every payment'}</span>
+          ${r.amount == null ? `<button class="bi-limit" data-id="${r.id}" style="font-size:12px;padding:3px 10px;border-radius:12px;border:1.5px solid var(--border);background:transparent;color:var(--text);cursor:pointer">Limit to an amount</button>` : ''}
+          <button class="bi-unignore" data-id="${r.id}" style="font-size:12px;padding:3px 10px;border-radius:12px;border:1.5px solid var(--border);background:transparent;color:var(--text);cursor:pointer">Remove</button>
+        </div>`).join('')}
+      </details>` : ''}
       ${skipped.length ? `<details style="padding:2px 16px 6px;font-size:12px;color:var(--text-2)">
         <summary style="cursor:pointer">${skipped.length} current-account item${skipped.length === 1 ? '' : 's'} skipped automatically in the last 2 weeks (already in your budget)</summary>
         ${skipped.map(r => `<div style="padding:3px 0">${fmtDate(r.date)} · ${fmt(Math.abs(Number(r.amount) || 0))} · ${String(r.description || '').replace(/</g, '&lt;')} — <i>${String(r.autoSkip).replace(/</g, '&lt;')}</i></div>`).join('')}
@@ -7933,6 +7942,28 @@ async function renderBankImport() {
   if (cutoffRow) cutoffRow.onclick = () => openDatePicker(cutoff || today(), today(), async d => {
     await setImportCutoff(d);
     showToast('Import date updated');
+    reRender();
+  });
+
+  // Turn an "every payment" rule into one for a single regular amount.
+  viewContainer.querySelectorAll('.bi-limit').forEach(b => b.onclick = () => {
+    const rule = ignoreRules.find(r => r.id === Number(b.dataset.id));
+    if (!rule) return;
+    openAmountPad(`Ignore ${rule.name || 'payments'} of about…`, 0, async v => {
+      const amt = Math.abs(v);
+      if (!amt) return;
+      await removeIgnoreRule(rule.id);
+      await addIgnoreRule(rule.token, rule.name, amt);
+      showToast(`Now ignoring only payments of about ${fmt(amt)}`);
+      reRender();
+    }, { noNegative: true });
+  });
+
+  viewContainer.querySelectorAll('.bi-unignore').forEach(b => b.onclick = async () => {
+    const rule = ignoreRules.find(r => r.id === Number(b.dataset.id));
+    if (!rule || !confirm(`Stop ignoring ${rule.name || 'this merchant'}${rule.amount != null ? ` payments of about ${fmt(rule.amount)}` : ''}? Future ones will come through for review.`)) return;
+    await removeIgnoreRule(rule.id);
+    showToast('No longer ignored');
     reRender();
   });
 
@@ -8121,12 +8152,42 @@ function wireBankReviewCards(root, rows, cats, catMap, afterAction) {
 
   root.querySelectorAll('.bi-always-ignore').forEach(btn => btn.onclick = () => {
     const { item, p } = rows[Number(btn.dataset.idx)];
-    if (!confirm(`Always ignore transactions from "${p.name}"? They won't be imported in future.`)) return;
-    runCardAction(btn, async () => {
-      await addIgnoreRule(p.token, p.name);
-      await ignoreImport(item.id);
-    }, 'Will always ignore ' + p.name);
+    const amt = Math.abs(Number(item.amount) || 0);
+    openIgnoreChoice(p.name, amt, scope => {
+      runCardAction(btn, async () => {
+        await addIgnoreRule(p.token, p.name, scope === 'amount' ? amt : null);
+        await ignoreImport(item.id);
+      }, scope === 'amount' ? `Will ignore ${p.name} payments of about ${fmt(amt)}` : 'Will always ignore ' + p.name);
+    });
   });
+}
+
+// "Always ignore" choice: just payments of about this amount (e.g. a regular
+// monthly payment from someone who also sends other amounts), or everything
+// from this merchant/person.
+function openIgnoreChoice(name, amount, onPick) {
+  const overlay = document.createElement('div');
+  overlay.className = 'sheet-overlay';
+  document.body.appendChild(overlay);
+  overlay.onclick = e => { if (e.target === overlay) overlay.remove(); };
+  const safe = String(name).replace(/</g, '&lt;');
+  overlay.innerHTML = `
+    <div class="sheet">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header"><span class="sheet-title">Always ignore</span><button class="sheet-close" id="ig-close">✕</button></div>
+      <div class="sheet-body" style="padding:16px">
+        <div style="font-size:14px;color:var(--text-2);line-height:1.5;margin-bottom:14px">What should be ignored from <b style="color:var(--text)">${safe}</b> in future?</div>
+        <button class="btn btn-primary btn-full" id="ig-amount" style="margin-bottom:6px">Only payments of about ${fmt(amount)}</button>
+        <div style="font-size:12px;color:var(--text-2);margin:0 2px 12px">Within ±${IGNORE_AMOUNT_TOLERANCE_PCT}% — for a regular payment. Other amounts from ${safe} still come through.</div>
+        <button class="btn btn-full" id="ig-all" style="margin-bottom:8px">Everything from ${safe}</button>
+        <button class="btn btn-full" id="ig-cancel" style="background:transparent;border:1.5px solid var(--border);color:var(--text-2)">Cancel</button>
+      </div>
+    </div>`;
+  const pick = scope => { overlay.remove(); onPick(scope); };
+  overlay.querySelector('#ig-close').onclick = () => overlay.remove();
+  overlay.querySelector('#ig-cancel').onclick = () => overlay.remove();
+  overlay.querySelector('#ig-amount').onclick = () => pick('amount');
+  overlay.querySelector('#ig-all').onclick = () => pick('all');
 }
 
 // Pop-up review sheet, opened from the transactions page so card spend can be
