@@ -193,6 +193,10 @@ back one day to the day of travel. Reviewers can change any date on the card.
 - A **booked** row whose pending twin (same amount, pending dated up to **7 days
   before**, 1 day slack) was already imported → upgrade that record in place,
   keeping the earlier (spend) date, category and note. Never shown.
+  Matching uses the **bank's** date (`bankDate`, stored on every import), not the
+  transaction's `date`, because the user may move a transaction (e.g. into last
+  month). If they did, their date is kept. Older imports without `bankDate` fall
+  back to their `createdAt` date.
 - A **pending** row is a new spend unless it's the same merchant, amount and day
   already logged (a re-fetch). A second pending charge for an identical amount on
   another day is a genuine second spend.

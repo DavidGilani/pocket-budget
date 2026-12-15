@@ -286,29 +286,41 @@ function daysApart(a, b) {
 
 const pence = v => Math.round(Math.abs(Number(v) || 0) * 100);
 
+// The date the BANK gave an imported record, for matching. The user may move
+// a transaction's date (e.g. into last month), so `date` can't be trusted for
+// this. New imports store `bankDate`; older ones fall back to when they were
+// created (≈ when the pending charge was confirmed), then to `date`.
+const bankDatesOf = r => [r.bankDate, r.createdAt ? String(r.createdAt).slice(0, 10) : null, r.date || r.startDate]
+  .filter(Boolean);
+
 // Find the imported PENDING record this booked row is the settlement of: same
-// amount, still marked pending, and dated up to a week BEFORE the booked row (a
-// charge is authorised first, then settles — never the other way round; one day
-// of slack allows for timestamp quirks). A fingerprint (amount + merchant) match
-// is preferred, else amount alone, covering merchant text that drifts between
-// pending and booked. Closest date wins. Looks at single transactions and at
-// distributions created from a pending import.
+// amount, still marked pending, and its BANK date up to a week before the booked
+// row (a charge is authorised first, then settles; one day of slack allows for
+// timestamp quirks) — regardless of any date the user has since given it. A
+// fingerprint (amount + merchant) match is preferred, else amount alone,
+// covering merchant text that drifts between pending and booked. Closest wins.
+// Looks at single transactions and at distributions created from a pending import.
 async function findPendingTwin(item) {
   const amt = pence(item.amount);
   if (!amt || !item.date) return null;
   const from = shiftDate(item.date, -SETTLE_WINDOW_DAYS), to = shiftDate(item.date, 1);
   const fp = fingerprintFor(item);
-  const byClosest = (a, b) => daysApart(a.date, item.date) - daysApart(b.date, item.date);
-  const pick = list => list.filter(r => r.bankFingerprint === fp).sort(byClosest)[0] || list.sort(byClosest)[0];
+  const inWindow = r => bankDatesOf(r).some(d => d >= from && d <= to);
+  const gap = r => Math.min(...bankDatesOf(r).map(d => daysApart(d, item.date)));
+  const pick = list => {
+    const ok = list.filter(inWindow).sort((a, b) => gap(a) - gap(b));
+    return ok.find(r => r.bankFingerprint === fp) || ok[0] || null;
+  };
 
-  const txns = (await db.transactions.where('date').between(from, to, true, true).toArray())
-    .filter(t => t.bankStatus === 'pending' && pence(t.amount) === amt);
-  if (txns.length) return { table: 'transactions', row: pick(txns) };
+  // Pending imports are few, so scan them all rather than by date (their date
+  // may have been moved anywhere).
+  const txns = await db.transactions.filter(t => t.bankStatus === 'pending' && pence(t.amount) === amt).toArray();
+  const t = pick(txns);
+  if (t) return { table: 'transactions', row: t };
 
-  const dists = (await db.distributions.where('startDate').between(from, to, true, true).toArray())
-    .filter(d => d.bankStatus === 'pending' && pence(d.totalAmount) === amt)
-    .map(d => ({ ...d, date: d.startDate }));
-  if (dists.length) return { table: 'distributions', row: pick(dists) };
+  const dists = await db.distributions.filter(d => d.bankStatus === 'pending' && pence(d.totalAmount) === amt).toArray();
+  const d = pick(dists);
+  if (d) return { table: 'distributions', row: d };
   return null;
 }
 
@@ -497,7 +509,10 @@ export async function confirmImport(item, { name, categoryId, note, type, date }
       // Keep the user's category and note, and the EARLIER date — the pending
       // row carries the day the spend was made; the booked date is often the
       // later day it settled.
-      const spendDate = [pendingMatch.date, spendDateFor(item)].filter(Boolean).sort()[0] || item.date;
+      // If the user moved the date (it differs from the bank's), keep theirs.
+      const userMoved = pendingMatch.bankDate && pendingMatch.date !== pendingMatch.bankDate;
+      const spendDate = userMoved ? pendingMatch.date
+        : ([pendingMatch.date, spendDateFor(item)].filter(Boolean).sort()[0] || item.date);
       await db.transactions.update(pendingMatch.id, {
         amount: signedAmount, date: spendDate, bankTransactionId: bankId,
         bankFingerprint: fp, bankStatus: 'booked', updatedAt: now,
@@ -522,7 +537,7 @@ export async function confirmImport(item, { name, categoryId, note, type, date }
     // is a genuine second spend and must come through.
     const seenDates = [item.date, spendDateFor(item)];
     const sameCharge = fp ? (await db.transactions.where('bankFingerprint').equals(fp).toArray())
-      .some(t => seenDates.includes(t.date)) : false;
+      .some(t => seenDates.includes(t.date) || (t.bankDate && seenDates.includes(t.bankDate))) : false;
     if (sameCharge) {
       await markImport(item.id, 'imported', { note: 'same pending charge re-seen' });
       return null;
@@ -534,6 +549,7 @@ export async function confirmImport(item, { name, categoryId, note, type, date }
     note: (note != null ? note : name || '').trim(),
     type: isDebit ? 'expense' : 'income', distributionId: null,
     bankTransactionId: bankId, bankFingerprint: fp, bankStatus, source: 'truelayer',
+    bankDate: item.date,   // the bank's own date, kept for matching even if `date` is moved
     createdAt: now, updatedAt: now, syncStatus: 'pending',
   };
   const txId = await db.transactions.add(txn);

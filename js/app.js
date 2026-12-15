@@ -819,6 +819,7 @@ async function saveEntry(overlay) {
       const it = state.entryImportItem;
       distData.bankTransactionId = it.bankTransactionId ? String(it.bankTransactionId) : null;
       distData.bankFingerprint = fingerprintFor(it);
+      distData.bankDate = it.date;   // bank's own date, for matching its settled version
       distData.bankStatus = it.bankStatus || 'booked';
     }
     let distId;
@@ -850,6 +851,7 @@ async function saveEntry(overlay) {
       const it = state.entryImportItem;
       txn.bankTransactionId = it.bankTransactionId ? String(it.bankTransactionId) : null;
       txn.bankFingerprint = fingerprintFor(it);
+      txn.bankDate = it.date;   // bank's own date, for matching its settled version
       txn.bankStatus = it.bankStatus || 'booked';
       txn.source = 'truelayer';
     }
@@ -7657,7 +7659,7 @@ async function renderSettings() {
         </div>
       </div>
       ${syncSection}
-      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 13 Dec 2026 at 14:20 GMT (v110)</div>
+      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 15 Dec 2026 at 09:35 GMT (v111)</div>
     </div>
   `;
   viewContainer.querySelector('#savings-target-row').onclick = () => openSavingsSheet();
