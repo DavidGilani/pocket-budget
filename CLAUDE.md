@@ -22,7 +22,7 @@ across their date range so they don't distort any single day.
   bundler, TypeScript, or a UI framework. Match the surrounding style.
 - **Files:**
   - `index.html` — shell + failsafe SW registration + CDN script tags.
-  - `js/app.js` — **the whole UI** (~6k lines): every `render*` view, every
+  - `js/app.js` — **the whole UI** (~8.6k lines): every `render*` view, every
     `open*` bottom-sheet editor, navigation, gestures. This is where almost all
     feature work happens.
   - `js/db.js` — Dexie schema (versioned `db.version(N).stores(...)`), the
@@ -45,6 +45,8 @@ across their date range so they don't distort any single day.
   - `.github/workflows/` — `bank-connect.yml`, `bank-sync.yml` (manual /
     Worker-triggered only).
   - `docs/` — detailed guides: `bank-import.md`, `mortgage-and-equity.md`.
+  - `tests/` — Playwright regression tests + perf benchmark with stubbed
+    Firebase and synthetic data; run `tests/run.sh` (see `tests/README.md`).
   - `migrate/extract.py` — one-off local importer for legacy data (not in CI).
 - **Runtime deps via CDN** (cached by the SW): Dexie 3.2.4 and Chart.js 4.4.0.
   Charts use Chart.js; there is no hand-rolled SVG charting here.
@@ -142,9 +144,40 @@ exception:
    (`TZ='Europe/London' date '+%-d %b %Y at %H:%M %Z'`) and match the new vN.
 3. Syntax-check before pushing: `node --check js/app.js` (and any other edited
    JS). Prefer targeted find-and-replace over large rewrites.
+   For anything touching bank import, distributions, Bank of Gilulu or
+   rendering, run `tests/run.sh` (and `tests/run.sh bench` for performance
+   work) and check every report has `"errors": []`. Add a test for new
+   behaviour where practical — synthetic data only.
 4. For category/data changes that must reach existing installs, add a
    `runDataMigrations()` step gated on the `dataVersion` setting (seeds only run
    on a fresh install). New Dexie object stores need a new `db.version(N)`.
+
+## Performance rules (learned the hard way — see v113)
+The real database holds tens of thousands of transactions; test against
+`tests/bench.mjs` (~20k) rather than a near-empty install.
+- **Never scan `db.transactions` in full** (`toArray()`/`filter()` on the whole
+  table) on a hot path or inside a loop. Use an index: `where('date')`,
+  `where('distributionId')`, `where('bankFingerprint').above('')` (imported
+  rows only), `orderBy(<index>).uniqueKeys()`. A v111 full scan per queued bank
+  item made Bank transactions take ~100 s.
+- One range query bucketed in memory beats N sequential per-month queries.
+- `renderView` is race-safe: each render has a sequence number, a stale render
+  can't overwrite a newer view, the spinner only shows after 150 ms, and it
+  dispatches `pl:rendered` (detail = view) when done. Keep that when editing it.
+- `fetchReviewable()` (bankimport.js) de-duplicates concurrent calls — the
+  Balance stack and Bank transactions page share one Firestore read.
+- Bank of Gilulu balances come from `bgSeries(txs, ratePeriods, toDate)` — one
+  daily pass returning `valueAt(date)`; don't call `bgCompoundedTotal` per row /
+  per chart point.
+
+## Smaller features worth knowing about
+- **Amount pad combine modes** (net-wealth snapshots): add several values
+  (e.g. multiple credit cards) or subtract one (a mortgage payment not yet
+  taken) before saving.
+- **Money friends owe**: entries can be undone, logged as income when repaid, or
+  let go (treated as an extra cost, or as already counted).
+- **Mortgage free chart**: pinch-to-zoom (`enablePinchZoom`), planned vs
+  current-pace lines — details in `docs/mortgage-and-equity.md`.
 
 ## PWA update propagation (mobile vs desktop)
 The SW serves same-origin app files network-first (so an online device gets the

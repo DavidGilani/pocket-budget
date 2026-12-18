@@ -1,6 +1,6 @@
 // Pocket Ledger Service Worker
 
-const CACHE = 'pocket-ledger-v113';
+const CACHE = 'pocket-ledger-v114';
 const APP_SHELL = [
   './',
   './index.html',

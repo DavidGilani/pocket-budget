@@ -258,4 +258,5 @@ deployed by hand**; the copy in this repo is the source of truth.
 
 Changes have been verified with a headless-Chromium harness (Playwright) that
 serves the app locally, stubs the Firebase SDK modules with an in-memory
-Firestore, and serves Dexie/Chart.js from npm (CDNs may be blocked in sandboxes).
+Firestore, and serves Dexie/Chart.js from npm (CDNs may be blocked in sandboxes). It lives in `tests/` — run `tests/run.sh`; `nw-test`, `ignore-test`,
+`moved-test` and `known-money-unit` cover this pipeline (see `tests/README.md`).

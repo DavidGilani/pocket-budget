@@ -7724,7 +7724,7 @@ async function renderSettings() {
         </div>
       </div>
       ${syncSection}
-      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 18 Dec 2026 at 18:59 GMT (v113)</div>
+      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 18 Dec 2026 at 19:03 GMT (v114)</div>
     </div>
   `;
   viewContainer.querySelector('#savings-target-row').onclick = () => openSavingsSheet();
