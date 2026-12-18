@@ -101,6 +101,11 @@ once wiped real transactions on another device. Rules:
 - On edit/delete of a distribution, delete its children **locally only**.
 - `ensureDistributionChildren()` (non-destructive; runs every app open) and
   `regenerateAllDistributionChildren()` (post-sync) rebuild missing children.
+  The post-sync rebuild is **incremental**: it stores a signature of each
+  distribution's child-affecting fields in localStorage (`pl.distChildSigs`) and
+  only rebuilds distributions whose signature changed or whose children are
+  missing, plus deletes orphaned children. If `generateDistributionChildren`
+  starts reading a new field, add it to `distSig`.
 
 ## Sync model (`js/sync.js`)
 - Local-first: writes go to Dexie immediately, then `queueWrite`/`queueDelete`

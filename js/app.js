@@ -83,8 +83,17 @@ function goBack() {
   navigate(prev, {}, true);
 }
 
+// Navigation bookkeeping: each render gets a sequence number so a slow, older
+// render can't finish last and overwrite the screen the user has since moved to.
+let renderSeq = 0, renderDoneSeq = 0;
+
 async function renderView(view) {
-  viewContainer.innerHTML = '<div class="spinner"></div>';
+  const seq = ++renderSeq;
+  // Only show a spinner if the screen is actually slow; quick screens just swap,
+  // avoiding a flash of blank/spinner on every tap.
+  const spinTimer = setTimeout(() => {
+    if (seq === renderSeq) viewContainer.innerHTML = '<div class="spinner"></div>';
+  }, 150);
   try {
     switch (view) {
       case 'balance':      await renderBalance(); break;
@@ -114,11 +123,20 @@ async function renderView(view) {
       default:             await renderBalance();
     }
   } catch (err) {
-    viewContainer.innerHTML = `<div class="empty-state"><div class="empty-icon">⚠️</div><div class="empty-title">Something went wrong</div><div class="empty-text">${err.message}</div></div>`;
+    if (seq === renderSeq) viewContainer.innerHTML = `<div class="empty-state"><div class="empty-icon">⚠️</div><div class="empty-title">Something went wrong</div><div class="empty-text">${err.message}</div></div>`;
     console.error(err);
   }
+  clearTimeout(spinTimer);
+  if (seq !== renderSeq) {
+    // A newer navigation started while this one rendered. If that newer render
+    // has already finished, this stale one just overwrote it — redraw it.
+    if (renderDoneSeq === renderSeq) renderView(state.view);
+    return;
+  }
+  renderDoneSeq = seq;
   // Restore the scroll position for this view (top for a first visit).
   viewContainer.scrollTop = scrollPositions[view] ?? 0;
+  document.dispatchEvent(new CustomEvent('pl:rendered', { detail: view }));
 }
 
 function showToast(msg) {
@@ -190,15 +208,38 @@ function showUploadReport(report, errorMsg) {
 // Re-derive distribution children locally after a pull. Distribution rows
 // themselves are synced; their daily child transactions are regenerated on each
 // device so we never have to write those ~16k rows to Firestore.
+//
+// Incremental: rebuilding every child on every sync (~12-16k IndexedDB writes
+// each time the app opened) was the main cause of the app feeling slow. Each
+// distribution's children are now only rebuilt when the distribution itself
+// changed (tracked by a per-device signature in localStorage), is new, or has
+// lost its children; children of deleted distributions are removed.
+const DIST_SIG_KEY = 'pl.distChildSigs';
+const distSig = d => [d.startDate, d.endDate, d.totalAmount, !!d.isIncome, d.categoryId, d.description].join('|');
+function loadDistSigs() { try { return JSON.parse(localStorage.getItem(DIST_SIG_KEY) || '{}'); } catch { return {}; } }
+function saveDistSigs(sigs) { try { localStorage.setItem(DIST_SIG_KEY, JSON.stringify(sigs)); } catch {} }
+
 async function regenerateAllDistributionChildren() {
   const dists = await db.distributions.toArray();
-  const childIds = await db.transactions.where('distributionId').above(0).primaryKeys();
-  if (childIds.length) await db.transactions.bulkDelete(childIds);
-  for (const dist of dists) {
-    if (!dist.id) continue;
-    const children = generateDistributionChildren(dist);
-    if (children.length) await db.transactions.bulkPut(children);
+  const oldSigs = loadDistSigs();
+  const withChildren = new Set(await db.transactions.orderBy('distributionId').uniqueKeys());
+  const live = new Set();
+  const sigs = {};
+  const changed = [];
+  for (const d of dists) {
+    if (!d.id || !d.startDate || !d.endDate) continue;
+    live.add(d.id);
+    sigs[d.id] = distSig(d);
+    if (oldSigs[d.id] !== sigs[d.id] || !withChildren.has(d.id)) changed.push(d);
   }
+  const orphans = [...withChildren].filter(id => id != null && !live.has(id));
+  if (orphans.length) await db.transactions.where('distributionId').anyOf(orphans).delete();
+  for (const d of changed) {
+    await db.transactions.where('distributionId').equals(d.id).delete();
+    const children = generateDistributionChildren(d);
+    if (children.length) await db.transactions.bulkAdd(children);
+  }
+  saveDistSigs(sigs);
 }
 
 // Non-destructive self-heal: make sure every distribution still has its daily
@@ -209,13 +250,13 @@ async function regenerateAllDistributionChildren() {
 // missing, so nothing is disturbed when everything is already intact.
 async function ensureDistributionChildren() {
   const dists = await db.distributions.toArray();
+  // One index read for every distribution that has children, rather than a
+  // separate count query per distribution.
+  const withChildren = new Set(await db.transactions.orderBy('distributionId').uniqueKeys());
   for (const dist of dists) {
-    if (!dist.id || !dist.startDate || !dist.endDate) continue;
-    const count = await db.transactions.where('distributionId').equals(dist.id).count();
-    if (count === 0) {
-      const children = generateDistributionChildren(dist);
-      if (children.length) await db.transactions.bulkAdd(children);
-    }
+    if (!dist.id || !dist.startDate || !dist.endDate || withChildren.has(dist.id)) continue;
+    const children = generateDistributionChildren(dist);
+    if (children.length) await db.transactions.bulkAdd(children);
   }
 }
 
@@ -1623,10 +1664,20 @@ async function renderAnalysis() {
     const me = isoDate(new Date(dt.getFullYear(), dt.getMonth() + 1, 0));
     avg12Months.push({ start: ms, end: me });
   }
-  const avg12Txns = await db.transactions
-    .where('date').between(avg12Months[11].start, avg12Months[0].end, true, true)
+  // One read covering the last 12 months AND the current month, bucketed by
+  // month — used for the 12-month averages and the month-on-month chart below
+  // (previously 7 separate, overlapping reads).
+  const curMonthStart = cycle.start.slice(0, 7) + '-01';
+  const curMonthEndDt = new Date(cycle.start + 'T12:00:00');
+  const curMonthEnd = isoDate(new Date(curMonthEndDt.getFullYear(), curMonthEndDt.getMonth() + 1, 0));
+  const spanTxns = await db.transactions
+    .where('date').between(avg12Months[11].start, curMonthEnd > avg12Months[0].end ? curMonthEnd : avg12Months[0].end, true, true)
     .filter(t => t.type === 'expense' || t.type === 'distributed_expense')
     .toArray();
+  const spendByMonth = {};
+  for (const t of spanTxns) { const m = t.date.slice(0, 7); spendByMonth[m] = (spendByMonth[m] || 0) + Math.abs(t.amount); }
+  const avg12Keys = new Set(avg12Months.map(m => m.start.slice(0, 7)));
+  const avg12Txns = spanTxns.filter(t => avg12Keys.has(t.date.slice(0, 7)) && t.date >= avg12Months[11].start && t.date <= avg12Months[0].end);
   const avg12ByCatMonth = {};
   for (const t of avg12Txns) {
     const m = t.date.slice(0, 7);
@@ -1646,13 +1697,9 @@ async function renderAnalysis() {
     dt.setMonth(dt.getMonth() - i);
     const ms = isoDate(new Date(dt.getFullYear(), dt.getMonth(), 1));
     const me = isoDate(new Date(dt.getFullYear(), dt.getMonth() + 1, 0));
-    const mTxns = await db.transactions
-      .where('date').between(ms, me, true, true)
-      .filter(t => t.type === 'expense' || t.type === 'distributed_expense')
-      .toArray();
     momMonths.push({
       label: dt.toLocaleDateString('en-GB', { month: 'short', year: '2-digit' }),
-      total: mTxns.reduce((s, t) => s + Math.abs(t.amount), 0),
+      total: spendByMonth[ms.slice(0, 7)] || 0,
     });
   }
 
@@ -6881,19 +6928,43 @@ function bgDailyFactor(annualRatePct) {
 // yet (0 days elapsed), matching the intuition that interest accrues from the day
 // after money lands. Returns the principal-plus-interest total.
 function bgCompoundedTotal(txs, ratePeriods, toDate) {
-  if (!txs.length) return 0;
+  return bgSeries(txs, ratePeriods, toDate)(toDate);
+}
+
+// The same daily-compounded balance for EVERY date, computed in one pass.
+// Returns valueAt(date) = bgCompoundedTotal(txs dated <= date, rates, date), so
+// a table row's running balance or a chart point is a lookup instead of a fresh
+// walk over years of days (which made Bank of Gilulu take seconds to open).
+function bgSeries(txs, ratePeriods, toDate) {
+  if (!txs.length) return () => 0;
   const sorted = [...txs].sort((a, b) => a.date.localeCompare(b.date));
   const rates = [...ratePeriods].sort((a, b) => a.fromDate.localeCompare(b.fromDate));
   const byDate = {};
   for (const t of sorted) byDate[t.date] = (byDate[t.date] || 0) + t.amount;
-  let balance = 0;
-  let d = sorted[0].date;
-  while (d <= toDate) {
+  const first = sorted[0].date;
+  const end = sorted[sorted.length - 1].date > toDate ? sorted[sorted.length - 1].date : toDate;
+  const values = new Map();
+  const factorCache = new Map();
+  let balance = 0, rate = 0, ri = 0;
+  const cur = new Date(first + 'T12:00:00Z');
+  for (let d = first; d <= end; ) {
     if (byDate[d]) balance += byDate[d];
-    if (d < toDate && balance !== 0) balance *= bgDailyFactor(bgRateOn(d, rates));
-    d = addDays(d, 1);
+    values.set(d, balance);              // value on d: deposits applied, no growth yet
+    while (ri < rates.length && rates[ri].fromDate <= d) rate = rates[ri++].rate;
+    if (balance !== 0) {
+      let f = factorCache.get(rate);
+      if (f === undefined) { f = bgDailyFactor(rate); factorCache.set(rate, f); }
+      balance *= f;                       // grows overnight into the next day
+    }
+    cur.setUTCDate(cur.getUTCDate() + 1);
+    d = cur.toISOString().slice(0, 10);
   }
-  return balance;
+  let lastKey = end, lastVal = values.get(end);
+  return date => {
+    if (date < first) return 0;
+    if (date <= lastKey) return values.get(date) ?? 0;
+    return lastVal;
+  };
 }
 
 // Interest earned in the window (fromDate, toDate]: the change in compounded
@@ -6965,10 +7036,8 @@ async function renderBankGilulu(activeHoldingId = 'summary') {
   // date — i.e. the daily-compounded value of every transaction up to and
   // including that date. A withdrawal that clears the account therefore shows a
   // £0.00 balance on its date.
-  const txsWithBalance = allTxs.map(t => {
-    const upTo = allTxs.filter(x => x.date <= t.date);
-    return { ...t, runningBalance: bgCompoundedTotal(upTo, ratePeriods, t.date) };
-  });
+  const series = bgSeries(allTxs, ratePeriods, toDate);
+  const txsWithBalance = allTxs.map(t => ({ ...t, runningBalance: series(t.date) }));
   const displayTxs = [...txsWithBalance].reverse(); // newest first
 
   function tabsHTML() {
@@ -7127,10 +7196,7 @@ async function renderBankGilulu(activeHoldingId = 'summary') {
   if (bgChartCanvas && allTxs.length > 0) {
     const sortedTxs = [...allTxs].sort((a, b) => a.date.localeCompare(b.date));
     const chartDates = [...new Set([...sortedTxs.map(t => t.date), toDate])].sort();
-    const chartValues = chartDates.map(d => {
-      const txsUpTo = sortedTxs.filter(t => t.date <= d);
-      return bgCompoundedTotal(txsUpTo, ratePeriods, d);
-    });
+    const chartValues = chartDates.map(d => series(d));
     const range = Math.max(...chartValues) - Math.min(...chartValues);
     const niceSteps = [10, 25, 50, 100, 250, 500, 1000, 2000, 5000];
     const step = niceSteps.find(s => range / s <= 7) ?? 10000;
@@ -7177,9 +7243,8 @@ async function renderBgSummary(holdings, ratePeriods, currentRate, toDate) {
   // balance-with-interest accrued to that date.
   const allTxDates = allHoldingTxs.flat().map(t => t.date);
   const chartDates = [...new Set([...allTxDates, toDate])].sort();
-  const chartValues = chartDates.map(d =>
-    perHolding.reduce((s, p) => s + bgCompoundedTotal(p.txs.filter(t => t.date <= d), ratePeriods, d), 0)
-  );
+  perHolding.forEach(p => { p.series = bgSeries(p.txs, ratePeriods, toDate); });
+  const chartValues = chartDates.map(d => perHolding.reduce((s, p) => s + p.series(d), 0));
   const hasChart = allTxDates.length > 0;
 
   const pillsHTML = `<button class="pill-btn active" data-holding-id="summary">📊 Summary</button>` +
@@ -7286,7 +7351,7 @@ async function renderBgSummary(holdings, ratePeriods, currentRate, toDate) {
       const colour = palette[i % palette.length];
       return {
         label: bgHoldingName(p.holding),
-        data: chartDates.map(d => bgCompoundedTotal(p.txs.filter(t => t.date <= d), ratePeriods, d)),
+        data: chartDates.map(d => p.series(d)),
         borderColor: colour,
         backgroundColor: colour,
         fill: false,
@@ -7659,7 +7724,7 @@ async function renderSettings() {
         </div>
       </div>
       ${syncSection}
-      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 15 Dec 2026 at 18:01 GMT (v112)</div>
+      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 18 Dec 2026 at 18:59 GMT (v113)</div>
     </div>
   `;
   viewContainer.querySelector('#savings-target-row').onclick = () => openSavingsSheet();

@@ -312,9 +312,12 @@ async function findPendingTwin(item) {
     return ok.find(r => r.bankFingerprint === fp) || ok[0] || null;
   };
 
-  // Pending imports are few, so scan them all rather than by date (their date
-  // may have been moved anywhere).
-  const txns = await db.transactions.filter(t => t.bankStatus === 'pending' && pence(t.amount) === amt).toArray();
+  // Only imported transactions carry a bankFingerprint, so read those through
+  // its index (a few hundred rows) rather than scanning every transaction —
+  // the full scan made the review list take tens of seconds with ~20k rows.
+  // Not by date: the user may have moved a pending charge's date anywhere.
+  const txns = await db.transactions.where('bankFingerprint').above('')
+    .filter(t => t.bankStatus === 'pending' && pence(t.amount) === amt).toArray();
   const t = pick(txns);
   if (t) return { table: 'transactions', row: t };
 
@@ -344,7 +347,17 @@ export function cutoffFrom(meta) {
 // Pending rows that are actually reviewable (after the cutoff). This is the
 // single source of truth for the badge, the review screen and auto-accept, so
 // they can never disagree about what's outstanding.
-export async function fetchReviewable() {
+// The review list is asked for by several things at once (Balance stack, the
+// background auto-accept pass, the Settings badge). Share one in-flight fetch so
+// they don't each repeat the Firestore reads and matching work.
+let reviewableInFlight = null;
+export function fetchReviewable() {
+  if (!reviewableInFlight) reviewableInFlight = fetchReviewableUncached().finally(() => { reviewableInFlight = null; });
+  // Re-check rows actioned while a shared fetch was already running.
+  return reviewableInFlight.then(r => ({ ...r, items: r.items.filter(i => !actionedIds.has(String(i.id))) }));
+}
+
+async function fetchReviewableUncached() {
   const [meta, fetched, ignoreRules, learned] = await Promise.all([
     getBankMeta(), fetchPending(), loadIgnoreRules(), loadLearnedRules(),
   ]);
