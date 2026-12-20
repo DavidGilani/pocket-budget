@@ -67,13 +67,16 @@ async function syncConnection(bankKey, CONN) {
   // card-only consent has no accounts and vice versa). Consent failures still throw.
   async function optional(path) {
     try { return (await api(path)).results || []; }
-    catch (e) { if (String(e.message).includes('Consent')) throw e; return []; }
+    catch (e) { if (String(e.message).includes('Consent')) throw e; console.log(`${CONN.label}: ${path} unavailable (${e.message})`); return []; }
   }
 
   // Go-live cutoff for THIS connection: import only transactions dated after
   // it, so nothing logged manually before this bank was connected is re-created.
   const cutoff = conn.data().importCutoffDate
     || (conn.data().connectedAt ? conn.data().connectedAt.slice(0, 10) : '0000-00-00');
+
+  const dayIso = n => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
+  const txFrom = dayIso(-60), txTo = dayIso(14);
 
   let seen = 0, queued = 0, skippedPreCutoff = 0, pendingQueued = 0;
   // Booked charges as {fingerprint, date}. A pending is only the same charge as
@@ -132,7 +135,10 @@ async function syncConnection(bankKey, CONN) {
 
   // 3. Transactions per source -> import queue (booked, then pending).
   for (const { acct, kind, base } of sources) {
-    const booked = (await api(`${base}/transactions`)).results || [];
+    // Ask for an explicit window that runs a fortnight into the future: with no
+    // `to`, the API stops at "now", and Nationwide dates weekend credits on the
+    // next working day, so those were silently left out until that day.
+    const booked = (await api(`${base}/transactions?from=${txFrom}&to=${txTo}`)).results || [];
     for (const t of booked) bookedTwins.push({ fp: fingerprint(t), date: (t.timestamp || '').slice(0, 10) });
     for (const t of booked) await queueOne(t, acct, kind, 'booked');
     // Pending gives near-real-time visibility; not every provider exposes it.

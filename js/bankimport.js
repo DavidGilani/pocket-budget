@@ -227,6 +227,18 @@ async function loadKnownMoney() {
 const activeOn = (r, d) => r.isActive !== false && (!r.startDate || r.startDate <= d)
   && (!r.endDate || r.endDate === '4001-01-01' || r.endDate >= d);
 
+// Words that say nothing about who a payment is to/from.
+const GENERIC_WORDS = new Set(['direct','debit','bank','credit','payment','payments','bacs','ltd','limited','via','the','and','for','monthly','bill','bills','plc','faster','standing','order','ref','transfer','card','account','gocardless','uk']);
+const nameWords = s => String(s || '').toLowerCase().replace(/[^a-z]+/g, ' ').split(' ')
+  .filter(w => w.length >= 3 && !GENERIC_WORDS.has(w));
+// A recurring item only explains a bank line if their names share a real word
+// (e.g. "Water" and "AFFINITY WATER"). Matching on amount alone wrongly
+// skipped a £15 charity donation as the £15 water bill.
+function namesMatch(recurringDesc, bankDesc) {
+  const bank = nameWords(bankDesc);
+  return nameWords(recurringDesc).some(w => bank.some(b => b.includes(w) || w.includes(b)));
+}
+
 export function knownMoneyReason(item, known) {
   if (item.accountKind !== 'account') return null;   // card spend is always reviewed
   const amt = Math.abs(Number(item.amount) || 0);
@@ -239,13 +251,13 @@ export function knownMoneyReason(item, known) {
   if (String(item.bankCategory || '').toUpperCase() === 'TRANSFER') return 'transfer between your accounts';
   if (isDebit && (/lloyds/i.test(desc) || /cre?di?t\s*card|card\s*(pmt|payment|repayment)/i.test(desc))) return 'credit card repayment';
   if (isDebit) {
-    const r = known.recExp.find(r => activeOn(r, d) && (same(r.amount)
+    const r = known.recExp.find(r => activeOn(r, d) && namesMatch(r.description, desc) && (same(r.amount)
       || (r.isShared && same((Number(r.amount) || 0) * (r.sharePercent ?? 50) / 100))));
     if (r) return `recurring expense: ${r.description || ''}`.trim();
     if (known.overpay.some(o => same(o.myAmount) && near(o.date, 7))) return 'mortgage overpayment';
   } else {
     // Salary etc. can vary a little month to month: allow 2%.
-    const r = known.recInc.find(r => activeOn(r, d) && same(r.amount, Math.max(0.01, Math.abs(Number(r.amount) || 0) * 0.02)));
+    const r = known.recInc.find(r => activeOn(r, d) && namesMatch(r.description, desc) && same(r.amount, Math.max(0.01, Math.abs(Number(r.amount) || 0) * 0.02)));
     if (r) return `recurring income: ${r.description || ''}`.trim();
   }
   if (known.transfers.some(t => same(t.amount) && near(t.date, 3))) return 'logged transfer';

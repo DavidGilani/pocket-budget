@@ -12,6 +12,7 @@ const fnSrc = (name) => { const b = src.slice(src.indexOf('export function ' + n
 const fn = new Function(fnSrc('deriveIsDebit') + grab('const activeOn', 'export function knownMoneyReason') + fnSrc('knownMoneyReason') + '; return knownMoneyReason;')();
 const known = {
   recExp: [{ description: 'Council tax', amount: 180, startDate: '2026-01-01', endDate: '4001-01-01' },
+           { description: 'Water', amount: 15, startDate: '2026-01-01', endDate: '4001-01-01' },
            { description: 'Energy', amount: 120, isShared: true, sharePercent: 50, startDate: '2026-01-01', endDate: '4001-01-01' }],
   recInc: [{ description: 'Salary', amount: 4200, startDate: '2026-01-01', endDate: '4001-01-01' }],
   overpay: [{ date: '2026-12-01', myAmount: 1000 }],
@@ -26,6 +27,8 @@ const cases = [
   ['salary (slightly different)', A({ amount: 4250, bankType: 'CREDIT', description: 'EMPLOYER LTD SALARY' })],
   ['mortgage overpayment', A({ amount: -1000, description: 'BARCLAYS MORTGAGE', date: '2026-12-02' })],
   ['logged transfer', A({ amount: -500, description: 'TRANSFER', date: '2026-12-11' })],
+  ['water bill DD', A({ amount: -15, description: 'Direct debit AFFINITY WATER CCP' })],
+  ['charity, same amount as water', A({ amount: -15, description: 'Direct debit CHARITY DONATION' })],
   ['one-off spend', A({ amount: -42.99, description: 'JOHN LEWIS' })],
   ['friend pays me back', A({ amount: 25, bankType: 'CREDIT', description: 'ALEX SMITH' })],
   ['credit card item (never skipped)', { accountKind: 'card', amount: -180, date: '2026-12-12', bankType: 'DEBIT', description: 'X' }],
