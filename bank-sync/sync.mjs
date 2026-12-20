@@ -75,9 +75,6 @@ async function syncConnection(bankKey, CONN) {
   const cutoff = conn.data().importCutoffDate
     || (conn.data().connectedAt ? conn.data().connectedAt.slice(0, 10) : '0000-00-00');
 
-  const dayIso = n => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
-  const txFrom = dayIso(-60), txTo = dayIso(14);
-
   let seen = 0, queued = 0, skippedPreCutoff = 0, pendingQueued = 0;
   // Booked charges as {fingerprint, date}. A pending is only the same charge as
   // a booked one if they share a fingerprint AND the booked one is dated on or
@@ -135,14 +132,13 @@ async function syncConnection(bankKey, CONN) {
 
   // 3. Transactions per source -> import queue (booked, then pending).
   for (const { acct, kind, base } of sources) {
-    // Ask for an explicit window that runs a fortnight into the future: with no
-    // `to`, the API stops at "now", and Nationwide dates weekend credits on the
-    // next working day, so those were silently left out until that day.
-    const booked = (await api(`${base}/transactions?from=${txFrom}&to=${txTo}`)).results || [];
+    const booked = (await api(`${base}/transactions`)).results || [];
     for (const t of booked) bookedTwins.push({ fp: fingerprint(t), date: (t.timestamp || '').slice(0, 10) });
     for (const t of booked) await queueOne(t, acct, kind, 'booked');
     // Pending gives near-real-time visibility; not every provider exposes it.
-    for (const t of await optional(`${base}/transactions/pending`)) {
+    const pend = await optional(`${base}/transactions/pending`);
+    console.log(`${CONN.label}: ${booked.length} booked, ${pend.length} pending from the bank; latest booked ${booked.map(t => (t.timestamp || '').slice(0, 10)).sort().pop() || 'none'}`);
+    for (const t of pend) {
       if (bookedTwinNear(fingerprint(t), (t.timestamp || '').slice(0, 10))) continue; // already settled
       await queueOne(t, acct, kind, 'pending');
     }
