@@ -5,7 +5,7 @@ import { fmt, fmtDate, fmtDateShort, dayName, today, isoDate, addDays, diffDays,
 import { calcRollingBalance, calcProjectedBalances, getCurrentCycle, getCycleForDate, calcDailyAllowance, getCycleBreakdown, generateDistributionChildren, getSavingsTarget } from './engine.js';
 import { signInWithGoogle, handleRedirectResult, signOutUser, auth } from './firebase.js';
 import { initSync, queueWrite, queueDelete, syncState, onSync, pullFromFirestore, uploadAllToFirestore, flushSyncQueue, getPendingSyncCount, downloadAllFromCloud, getCloudCounts, pingFirestore, getLastUploadReport } from './sync.js';
-import { fetchReviewable, proposeForItem, confirmImport, ignoreImport, loadLearnedRules, upsertLearnedRule, processAutoAccepts, isAutoAcceptOn, setImportCutoff, findPossibleDuplicate, requestBankPullNow, addIgnoreRule, fingerprintFor, markImported, spendDateFor, recentAutoSkips, loadIgnoreRules, removeIgnoreRule, IGNORE_AMOUNT_TOLERANCE_PCT } from './bankimport.js';
+import { fetchReviewable, proposeForItem, confirmImport, ignoreImport, loadLearnedRules, upsertLearnedRule, processAutoAccepts, isAutoAcceptOn, setImportCutoff, findPossibleDuplicate, requestBankPullNow, waitForBankPull, addIgnoreRule, fingerprintFor, markImported, spendDateFor, recentAutoSkips, loadIgnoreRules, removeIgnoreRule, IGNORE_AMOUNT_TOLERANCE_PCT } from './bankimport.js';
 
 const state = {
   view: 'balance',
@@ -139,14 +139,44 @@ async function renderView(view) {
   document.dispatchEvent(new CustomEvent('pl:rendered', { detail: view }));
 }
 
-function showToast(msg) {
+function showToast(msg, ms = 2200) {
   const old = document.querySelector('.toast');
   if (old) old.remove();
   const t = document.createElement('div');
   t.className = 'toast';
   t.textContent = msg;
   document.body.appendChild(t);
-  setTimeout(() => t.remove(), 2200);
+  setTimeout(() => t.remove(), ms);
+}
+
+// Tap-to-pull: start the bank job, keep `onBusy` true until it finishes, then
+// say what came through. Counts rows the job created; those still awaiting
+// review are reported separately from ones auto-skipped or ignored by a rule.
+let bankPullRunning = false;
+async function runBankPull({ onDone } = {}) {
+  if (bankPullRunning) { showToast('Still checking the bank…'); return; }
+  bankPullRunning = true;
+  const startIso = new Date().toISOString();
+  try {
+    await requestBankPullNow();
+    showToast('Checking the bank for new transactions…');
+    const { finished, created, meta } = await waitForBankPull(startIso);
+    if (!finished) { showToast('The bank is taking longer than usual. New transactions will appear when it finishes.', 4000); return; }
+    const { items } = await fetchReviewable();
+    const reviewIds = new Set(items.map(i => String(i.id)));
+    const toReview = created.filter(c => reviewIds.has(String(c.id))).length;
+    const n = created.length;
+    let msg = n
+      ? `${n} new transaction${n === 1 ? '' : 's'} found` + (n - toReview ? ` (${toReview} to review, ${n - toReview} skipped or auto-added)` : '')
+      : 'No new transactions found';
+    if (meta?.needsReconsent) msg += `. ${meta.reconsentLabels.join(', ')} needs reconnecting.`;
+    showToast(msg, 4000);
+  } catch (e) {
+    showToast('Pull failed: ' + e.message, 4000);
+  } finally {
+    bankPullRunning = false;
+    if (onDone) onDone();
+  }
 }
 
 // Blocking progress overlay for long sync operations, so a stalled upload is
@@ -372,17 +402,13 @@ async function renderBalance() {
   if (refreshFab) refreshFab.onclick = async () => {
     if (refreshFab.classList.contains('spinning')) return;
     refreshFab.classList.add('spinning');
-    try {
-      await requestBankPullNow();
-      showToast('Pull started — new spend appears in ~1–2 min');
-      // The GitHub job takes about a minute; re-check automatically.
-      setTimeout(() => { if (state.view === 'balance') renderBalance(); }, 90000);
-    } catch (e) {
-      showToast('Pull failed: ' + e.message);
-    } finally {
-      setTimeout(() => refreshFab.classList.remove('spinning'), 1500);
-    }
+    await runBankPull({ onDone: () => {
+      refreshFab.classList.remove('spinning');
+      if (state.view === 'balance') renderBalance();
+    } });
   };
+  // Re-entering the page mid-pull keeps the arrows spinning.
+  if (refreshFab && bankPullRunning) refreshFab.classList.add('spinning');
   viewContainer.querySelector('#balance-menu-btn').onclick = () => navigate('settings');
   viewContainer.querySelector('#balance-cycle-btn').onclick = () => navigate('breakdown');
   const wealthBannerBtn = viewContainer.querySelector('#wealth-banner-btn');
@@ -7724,7 +7750,7 @@ async function renderSettings() {
         </div>
       </div>
       ${syncSection}
-      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 18 Dec 2026 at 19:03 GMT (v114)</div>
+      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 20 Dec 2026 at 08:41 GMT (v115)</div>
     </div>
   `;
   viewContainer.querySelector('#savings-target-row').onclick = () => openSavingsSheet();
@@ -7981,18 +8007,10 @@ async function renderBankImport() {
 
   const pullBtn = viewContainer.querySelector('#bi-pull');
   if (pullBtn) pullBtn.onclick = async () => {
-    pullBtn.disabled = true; pullBtn.textContent = '⏳ Asking the bank…';
-    try {
-      await requestBankPullNow();
-      showToast('Pull started — new spend appears in ~1–2 min');
-      // The GitHub job takes about a minute; re-check automatically.
-      setTimeout(() => { if (state.view === 'bankImport') reRender(); }, 90000);
-      pullBtn.textContent = '✓ Started';
-    } catch (e) {
-      showToast('Pull failed: ' + e.message);
-      pullBtn.disabled = false; pullBtn.textContent = '⚡ Pull from bank now';
-    }
+    pullBtn.disabled = true; pullBtn.textContent = '⏳ Checking the bank…';
+    await runBankPull({ onDone: () => { if (state.view === 'bankImport') reRender(); } });
   };
+  if (pullBtn && bankPullRunning) { pullBtn.disabled = true; pullBtn.textContent = '⏳ Checking the bank…'; }
 
   viewContainer.querySelector('#bi-pull-url-row').onclick = async () => {
     const cur = (await getSetting('bankPullUrl')) || '';

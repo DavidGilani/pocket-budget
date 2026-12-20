@@ -427,6 +427,32 @@ export async function requestBankPullNow() {
   return true;
 }
 
+// After requestBankPullNow(): wait for the GitHub job to finish. Each bank's
+// meta doc gets a fresh lastSyncAt when its sync completes, so poll until every
+// connection that isn't awaiting re-consent has synced since `startIso` (or a
+// bank newly needs re-consent, or we time out). Then return the queue rows the
+// job created since `startIso`.
+export async function waitForBankPull(startIso, { timeoutMs = 240000, intervalMs = 8000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let meta = null, finished = false;
+  while (Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, intervalMs));
+    meta = await getBankMeta();
+    const conns = (meta && meta.connections) || [];
+    const live = conns.filter(c => !c.needsReconsent);
+    if (conns.length && live.every(c => c.lastSyncAt && c.lastSyncAt > startIso)) { finished = true; break; }
+    if (meta && meta.needsReconsent && live.every(c => c.lastSyncAt && c.lastSyncAt > startIso)) { finished = true; break; }
+  }
+  let created = [];
+  if (finished && auth.currentUser) {
+    try {
+      const snap = await getDocs(query(importQueueRef(), where('createdAt', '>=', startIso)));
+      created = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    } catch (e) { console.warn('new-row check failed', e?.message); }
+  }
+  return { finished, created, meta };
+}
+
 // Queue rows actioned in this app session (confirmed/ignored). Remembered
 // locally so the review lists drop them straight away, even before Firestore
 // has written the new status.
