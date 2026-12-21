@@ -27,6 +27,7 @@ empty** (it collects uncaught page errors) and the values should match below.
 | `nw-test.mjs` | Nationwide + Lloyds queue, auto-skip of known money, expired-consent banner | 2 review cards (Tesco, John Lewis); 2 auto-skips; banner only when `expired: true` |
 | `ignore-test.mjs` | "Always ignore" amount-limited rules (±10%), Ignored merchants list | £905 "bills" auto-ignored next month, £45/£120 payments still reviewable as income |
 | `moved-test.mjs` | Pending charge moved to an earlier date, then booked | Keeps the moved date, 1 copy only (`bankDate` reconcile) |
+| `taxexp-test.mjs` | Business expenses: JSON import, monthly pro-rating, business-use %, missing £ amount, duplicate-safe re-import | 3 rows, total £220.00, still 3 after re-import, Tax returns row shows "(3, 1 to check) £220.00" |
 | `bench.mjs` | Seeds ~20k transactions, 300 big expenses, BoG, import queue; times cold start + every view at 4× CPU throttle | See baseline below; `txCountAfter` must equal the seeded count (no loss/duplication) |
 
 ### Performance baseline (v113, 4× CPU throttle, ~20k transactions)

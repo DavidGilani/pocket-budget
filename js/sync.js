@@ -12,7 +12,7 @@ const TABLES = [
   'friendHoldings', 'friendTransactions', 'accountRates', 'accountTransfers',
   'mortgageOverpayments', 'helpToBuyPayments', 'investmentContributions',
   'charityDonations', 'apcPurchases', 'friendLoans',
-  'trips', 'tripPeople', 'tripSpends', 'merchantRules',
+  'trips', 'tripPeople', 'tripSpends', 'merchantRules', 'taxExpenses',
 ];
 
 // Upload order: smallest + most-precious tables first, so that if the Firestore
@@ -24,7 +24,7 @@ const UPLOAD_ORDER = [
   'recurringIncome', 'recurringExpenses', 'friendTransactions',
   'accountRates', 'accountTransfers', 'mortgageOverpayments', 'helpToBuyPayments',
   'investmentContributions', 'charityDonations', 'apcPurchases', 'friendLoans',
-  'trips', 'tripPeople', 'tripSpends', 'merchantRules',
+  'trips', 'tripPeople', 'tripSpends', 'merchantRules', 'taxExpenses',
   'accountSnapshots', 'distributions', 'transactions',
 ];
 

@@ -86,6 +86,12 @@ across their date range so they don't distort any single day.
   `accountTransfers`, and the financial-goals logs (`mortgageOverpayments`,
   `helpToBuyPayments`, `investmentContributions`, `charityDonations`,
   `apcPurchases`).
+- `taxExpenses` — consultancy business expenses for Self Assessment (Tax
+  returns → Business expenses). Filed by `taxYear` (the year claimed, which can
+  differ from `date`); `amount` is sterling paid (null until known for
+  foreign-currency invoices); `businessPct`; `recurringMonthly` rows are
+  counted per payment inside the tax year (`taxExpenseClaim`). Real receipts are
+  loaded by the in-app JSON import, never committed (the repo is public).
 - `friendHoldings` / `friendTransactions` — **Bank of Gilulu**. One holding per
   person; interest is simple interest split across global rate periods
   (`bgRatePeriods` setting). The summary view aggregates every holding and charts

@@ -104,6 +104,7 @@ async function renderView(view) {
       case 'distributions':await renderDistributions(); break;
       case 'extraIncomes': await renderExtraIncomes(); break;
       case 'taxReturns':   await renderTaxReturns(); break;
+      case 'taxExpenses':  await renderTaxExpenses(); break;
       case 'accounts':     await renderAccounts(); break;
       case 'netWealth':    await renderNetWealth(); break;
       case 'mortgageFree': await renderMortgageFree(); break;
@@ -2425,6 +2426,16 @@ async function renderTaxReturns() {
   // even with no extra income (so donations can be tracked through the year).
   const yearsSet = new Set(Object.keys(byYear).map(Number));
   for (let ty = TAX_TOOLS_FROM_YEAR; ty <= curTyStart; ty++) yearsSet.add(ty);
+  // Business expenses claimed per tax year (consultancy).
+  const expByYear = {};
+  for (const x of await db.taxExpenses.toArray()) {
+    const ty = Number(x.taxYear);
+    expByYear[ty] ??= { total: 0, n: 0, checks: 0 };
+    expByYear[ty].total += taxExpenseClaim(x, ty).claim;
+    expByYear[ty].n++;
+    if (x.needsCheck || x.amount == null) expByYear[ty].checks++;
+    yearsSet.add(ty);
+  }
   const years = [...yearsSet].sort((a, b) => b - a);
 
   // Load any saved interest / gift-aid figures for the displayed years.
@@ -2509,6 +2520,10 @@ async function renderTaxReturns() {
     const interestRow = toolsAvailable
       ? sumRow('Taxable interest', interest ? fmt(interestTotal) : '—', smallBtn('tax-interest-btn', interest ? 'Edit' : 'Add'))
       : '';
+    const ex = expByYear[ty];
+    const expenseRow = (toolsAvailable || ex)
+      ? sumRow(`Business expenses${ex ? ` (${ex.n}${ex.checks ? `, ${ex.checks} to check` : ''})` : ''}`, ex ? fmt(ex.total) : '—', smallBtn('tax-expenses-btn', ex ? 'View' : 'Add'))
+      : '';
     const giftAidRow = toolsAvailable
       ? sumRow('Gift-aided donations', giftAid ? fmt(giftAidTotal) : '—', smallBtn('tax-charity-btn', giftAid ? 'Edit' : 'Add'))
       : '';
@@ -2531,6 +2546,7 @@ async function renderTaxReturns() {
             ${interestRow}
             ${sumRow('Total taxable income', `<span style="color:var(--green,#43A047)">${fmt(taxableTotal)}</span>`, '')}
             <div style="border-top:1px dashed var(--border);margin:4px 0"></div>
+            ${expenseRow}
             ${giftAidRow}
           </div>
           ${est && hasEstInputs ? `
@@ -2581,7 +2597,254 @@ async function renderTaxReturns() {
   });
   delegate(viewContainer, 'click', '.tax-interest-btn', (e, el) => openTaxInterestEditor(Number(el.dataset.ty), renderTaxReturns));
   delegate(viewContainer, 'click', '.tax-charity-btn', (e, el) => openTaxGiftAidEditor(Number(el.dataset.ty), renderTaxReturns));
+  delegate(viewContainer, 'click', '.tax-expenses-btn', (e, el) => navigate('taxExpenses', { taxExpYear: Number(el.dataset.ty) }));
 }
+
+// ── Business expenses (consultancy) ───────────────────────────────────────────
+// One row per receipt, or per recurring monthly cost (e.g. a professional
+// membership), filed against the tax year it is claimed in (`taxYear`), which
+// can differ from the purchase date (e.g. equipment bought earlier and brought
+// into business use later). `amount` is the sterling actually paid; it is left
+// empty when only a foreign-currency invoice is in hand (fill it in from the
+// bank statement). `businessPct` is the share claimed for the business.
+const TAX_TRADING_ALLOWANCE = 1000;
+const TAX_EXPENSE_CATS = {
+  office:    'Phone, stationery and other office costs',
+  equipment: 'Equipment (cash basis: office costs; traditional: capital allowances)',
+  other:     'Other allowable business expenses',
+  travel:    'Car, van and travel expenses',
+  training:  'Training (to keep existing skills up to date)',
+};
+
+function taxExpenseClaim(x, ty) {
+  const pct = x.businessPct == null ? 100 : Number(x.businessPct);
+  const amt = Number(x.amount) || 0;
+  if (!x.recurringMonthly) {
+    const gross = amt;
+    return { gross, claim: gross * pct / 100, months: 0 };
+  }
+  // Count the monthly payments (same day each month as `date`) that fall
+  // inside the tax year and before any end date.
+  const tyStart = `${ty}-04-06`, tyEnd = `${ty + 1}-04-05`;
+  const stop = x.endDate && x.endDate < tyEnd ? x.endDate : tyEnd;
+  let [y, m, d] = (x.date || tyStart).split('-').map(Number);
+  let months = 0;
+  for (let i = 0; i < 600; i++) {
+    const dim = new Date(y, m, 0).getDate();
+    const iso = `${y}-${String(m).padStart(2, '0')}-${String(Math.min(d, dim)).padStart(2, '0')}`;
+    if (iso > stop) break;
+    if (iso >= tyStart) months++;
+    m++; if (m > 12) { m = 1; y++; }
+  }
+  const gross = amt * months;
+  return { gross, claim: gross * pct / 100, months };
+}
+
+const escHtml = v => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+
+async function renderTaxExpenses() {
+  const ty = Number(state.taxExpYear) || ukTaxYearStart(today());
+  const rows = (await db.taxExpenses.where('taxYear').equals(ty).toArray())
+    .sort((a, b) => (a.date || '').localeCompare(b.date || ''));
+  const withClaim = rows.map(x => ({ x, c: taxExpenseClaim(x, ty) }));
+  const total = withClaim.reduce((s, r) => s + r.c.claim, 0);
+  const missing = rows.filter(x => x.amount == null || x.amount === '').length;
+  const checks = rows.filter(x => x.needsCheck).length;
+
+  const byCat = {};
+  for (const r of withClaim) {
+    const k = r.x.category || 'other';
+    (byCat[k] ??= []).push(r);
+  }
+
+  const itemHtml = ({ x, c }) => {
+    const pct = x.businessPct == null ? 100 : Number(x.businessPct);
+    const amtTxt = x.amount == null || x.amount === ''
+      ? `<span style="color:var(--red)">£ to add</span>`
+      : x.recurringMonthly ? `${fmt(Number(x.amount))} × ${c.months} mo` : fmt(Number(x.amount));
+    const flags = [
+      pct !== 100 ? `${pct}% business` : '',
+      x.origAmount ? `${escHtml(x.origAmount)}` : '',
+      x.needsCheck ? '<span style="color:#E65100">⚠ check</span>' : '',
+    ].filter(Boolean).join(' · ');
+    return `
+      <div class="taxexp-row" data-id="${x.id}" style="display:flex;justify-content:space-between;gap:12px;padding:10px 0;border-bottom:1px solid var(--border);cursor:pointer">
+        <div style="min-width:0">
+          <div style="font-size:14px;font-weight:500">${escHtml(x.supplier)}${x.description ? ` · <span style="font-weight:400">${escHtml(x.description)}</span>` : ''}</div>
+          <div style="font-size:12px;color:var(--text-2)">${x.date ? fmtDate(x.date) : ''}${x.recurringMonthly ? ' · monthly' : ''}${x.ref ? ` · ${escHtml(x.ref)}` : ''}</div>
+          ${flags ? `<div style="font-size:11px;color:var(--text-2);padding-top:2px">${flags}</div>` : ''}
+        </div>
+        <div style="text-align:right;white-space:nowrap">
+          <div style="font-size:14px;font-weight:600">${fmt(c.claim)}</div>
+          <div style="font-size:11px;color:var(--text-2)">${amtTxt}</div>
+        </div>
+      </div>`;
+  };
+
+  const catHtml = Object.keys(TAX_EXPENSE_CATS).filter(k => byCat[k]).map(k => `
+    <div class="settings-section">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;padding:0 12px 6px">
+        <span class="settings-section-title" style="padding:0">${TAX_EXPENSE_CATS[k]}</span>
+        <span style="font-size:12px;font-weight:600">${fmt(byCat[k].reduce((s, r) => s + r.c.claim, 0))}</span>
+      </div>
+      <div class="settings-card">${byCat[k].map(itemHtml).join('')}</div>
+    </div>`).join('');
+
+  const better = total > TAX_TRADING_ALLOWANCE;
+  viewContainer.innerHTML = `
+    <div class="settings-screen">
+      <div class="screen-header">
+        <button class="icon-btn" onclick="window.app.goBack()"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="15 18 9 12 15 6"/></svg></button>
+        <span class="screen-title">Expenses ${taxYearLabel(ty)}</span>
+        <div style="width:34px"></div>
+      </div>
+      <div style="margin:12px;padding:14px 16px;background:var(--bg-2,#f5f5f7);border-radius:12px;border:1px solid var(--border)">
+        <div style="display:flex;justify-content:space-between;align-items:center">
+          <span style="font-size:14px;font-weight:600">Allowable expenses claimed</span>
+          <span style="font-size:20px;font-weight:800">${fmt(total)}</span>
+        </div>
+        <div style="font-size:12px;color:var(--text-2);line-height:1.55;padding-top:6px">
+          You can deduct these <em>or</em> the £1,000 trading allowance, not both.
+          ${better
+            ? `Your expenses are ${fmt(total - TAX_TRADING_ALLOWANCE)} more than the allowance, so itemising them gives the bigger deduction.`
+            : `They are ${fmt(TAX_TRADING_ALLOWANCE - total)} below the allowance, so claiming the flat £1,000 is currently better.`}
+          ${missing ? `<br><strong>${missing}</strong> item${missing === 1 ? ' needs its' : 's need their'} sterling amount from your bank statement.` : ''}
+          ${checks ? `<br><strong>${checks}</strong> item${checks === 1 ? ' is' : 's are'} marked to check before filing.` : ''}
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;padding:0 12px 12px">
+        <button class="btn" id="taxexp-add" style="flex:1">＋ Add</button>
+        <button class="btn" id="taxexp-copy" style="flex:1">Copy summary</button>
+        <button class="btn" id="taxexp-import" style="flex:1">Import</button>
+        <input type="file" id="taxexp-file" accept=".json,application/json" style="display:none">
+      </div>
+      ${rows.length ? catHtml : `<div class="empty-state"><div class="empty-icon">🧾</div><div class="empty-text">No business expenses for ${taxYearLabel(ty)} yet.</div></div>`}
+      <div style="text-align:center;padding:8px 20px 24px;color:var(--text-2);font-size:11px;line-height:1.5">Keep receipts for at least 5 years after the 31 January filing deadline. A personal record, not tax advice.</div>
+    </div>`;
+
+  delegate(viewContainer, 'click', '.taxexp-row', async (e, el) => {
+    const x = await db.taxExpenses.get(Number(el.dataset.id));
+    if (x) openTaxExpenseEditor(x, ty, renderTaxExpenses);
+  });
+  viewContainer.querySelector('#taxexp-add').onclick = () => openTaxExpenseEditor(null, ty, renderTaxExpenses);
+  viewContainer.querySelector('#taxexp-copy').onclick = async () => {
+    const lines = [`Business expenses ${taxYearLabel(ty)}`, ''];
+    for (const k of Object.keys(TAX_EXPENSE_CATS).filter(k => byCat[k])) {
+      lines.push(`${TAX_EXPENSE_CATS[k]}: ${fmt(byCat[k].reduce((s, r) => s + r.c.claim, 0))}`);
+      for (const { x, c } of byCat[k]) {
+        const pct = x.businessPct == null ? 100 : Number(x.businessPct);
+        lines.push(`  ${x.date || ''}  ${x.supplier}${x.description ? ' – ' + x.description : ''}${x.ref ? ' (' + x.ref + ')' : ''}: ${fmt(c.claim)}${pct !== 100 ? ` (${pct}% of ${fmt(c.gross)})` : ''}${x.recurringMonthly ? ` (${c.months} months)` : ''}${x.amount == null || x.amount === '' ? ' [£ amount missing]' : ''}`);
+      }
+      lines.push('');
+    }
+    lines.push(`Total allowable expenses: ${fmt(total)}`);
+    const text = lines.join('\n');
+    try { await navigator.clipboard.writeText(text); showToast('Summary copied'); }
+    catch { prompt('Copy the summary:', text); }
+  };
+  const fileInput = viewContainer.querySelector('#taxexp-file');
+  viewContainer.querySelector('#taxexp-import').onclick = () => fileInput.click();
+  fileInput.onchange = async () => {
+    const f = fileInput.files[0];
+    if (!f) return;
+    try {
+      const data = JSON.parse(await f.text());
+      const list = Array.isArray(data) ? data : (data.taxExpenses || []);
+      const existing = await db.taxExpenses.toArray();
+      const key = x => `${x.taxYear}|${x.date}|${(x.supplier || '').toLowerCase()}|${x.ref || ''}|${x.description || ''}`;
+      const have = new Set(existing.map(key));
+      let added = 0;
+      for (const raw of list) {
+        const rec = {
+          taxYear: Number(raw.taxYear) || ty, date: raw.date || '', supplier: raw.supplier || '',
+          description: raw.description || '', category: TAX_EXPENSE_CATS[raw.category] ? raw.category : 'other',
+          amount: raw.amount == null || raw.amount === '' ? null : Number(raw.amount),
+          origAmount: raw.origAmount || '', businessPct: raw.businessPct == null ? 100 : Number(raw.businessPct),
+          recurringMonthly: !!raw.recurringMonthly, endDate: raw.endDate || '', ref: raw.ref || '',
+          receiptFile: raw.receiptFile || '', notes: raw.notes || '', needsCheck: !!raw.needsCheck,
+          createdAt: new Date().toISOString(),
+        };
+        if (have.has(key(rec))) continue;
+        const id = await db.taxExpenses.add(rec);
+        queueWrite('taxExpenses', id).catch(() => {});
+        have.add(key(rec)); added++;
+      }
+      showToast(`${added} expense${added === 1 ? '' : 's'} imported${list.length - added ? `, ${list.length - added} already there` : ''}`, 3500);
+      renderTaxExpenses();
+    } catch (e) {
+      showToast('Import failed: ' + e.message, 4000);
+    }
+  };
+}
+
+function openTaxExpenseEditor(item, ty, onSaved) {
+  const x = item || { taxYear: ty, date: today(), businessPct: 100, category: 'office' };
+  const overlay = document.createElement('div');
+  overlay.className = 'sheet-overlay';
+  document.body.appendChild(overlay);
+  overlay.onclick = e => { if (e.target === overlay) overlay.remove(); };
+  const tyNow = ukTaxYearStart(today());
+  const tyOpts = [];
+  for (let y = tyNow + 1; y >= TAX_TOOLS_FROM_YEAR; y--) tyOpts.push(`<option value="${y}" ${Number(x.taxYear) === y ? 'selected' : ''}>${taxYearLabel(y)}</option>`);
+  const field = (label, html) => `<div class="form-group"><label class="form-label">${label}</label>${html}</div>`;
+  overlay.innerHTML = `
+    <div class="sheet" style="max-height:92vh">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header"><span class="sheet-title">${item ? 'Edit' : 'Add'} business expense</span><button class="sheet-close" id="te-close">✕</button></div>
+      <div class="sheet-body" style="padding:16px;overflow-y:auto;max-height:calc(92vh - 60px)">
+        ${field('Supplier', `<input class="form-input" id="te-sup" value="${escHtml(x.supplier)}" placeholder="e.g. Back Market">`)}
+        ${field('What it is', `<input class="form-input" id="te-desc" value="${escHtml(x.description)}" placeholder="e.g. Refurbished laptop">`)}
+        <div style="display:flex;gap:8px">
+          <div style="flex:1">${field('Date paid', `<input class="form-input" id="te-date" type="date" value="${escHtml(x.date)}">`)}</div>
+          <div style="flex:1">${field('Claim in tax year', `<select class="form-select" id="te-ty">${tyOpts.join('')}</select>`)}</div>
+        </div>
+        ${field('Category on the return', `<select class="form-select" id="te-cat">${Object.entries(TAX_EXPENSE_CATS).map(([k, v]) => `<option value="${k}" ${x.category === k ? 'selected' : ''}>${v}</option>`).join('')}</select>`)}
+        <div style="display:flex;gap:8px">
+          <div style="flex:1">${field('Paid in £ (incl. VAT)', `<input class="form-input" id="te-amt" type="number" step="0.01" inputmode="decimal" value="${x.amount ?? ''}" placeholder="from bank statement">`)}</div>
+          <div style="flex:1">${field('Business use %', `<input class="form-input" id="te-pct" type="number" min="0" max="100" step="1" inputmode="numeric" value="${x.businessPct ?? 100}">`)}</div>
+        </div>
+        ${field('Original currency amount (if not £)', `<input class="form-input" id="te-orig" value="${escHtml(x.origAmount)}" placeholder="e.g. $120.00">`)}
+        <label style="display:flex;align-items:center;gap:8px;font-size:14px;padding:4px 0 10px"><input type="checkbox" id="te-rec" ${x.recurringMonthly ? 'checked' : ''}> Monthly payment (amount is per month, from the date paid)</label>
+        <div id="te-end-wrap" style="${x.recurringMonthly ? '' : 'display:none'}">${field('Last payment (blank if ongoing)', `<input class="form-input" id="te-end" type="date" value="${escHtml(x.endDate)}">`)}</div>
+        ${field('Invoice / order number', `<input class="form-input" id="te-ref" value="${escHtml(x.ref)}">`)}
+        ${field('Receipt file', `<input class="form-input" id="te-file" value="${escHtml(x.receiptFile)}" placeholder="file name in your receipts folder">`)}
+        ${field('Notes', `<textarea class="form-input" id="te-notes" rows="3">${escHtml(x.notes)}</textarea>`)}
+        <label style="display:flex;align-items:center;gap:8px;font-size:14px;padding:4px 0 14px"><input type="checkbox" id="te-check" ${x.needsCheck ? 'checked' : ''}> Needs checking before filing</label>
+        <button class="btn btn-primary btn-full" id="te-save" style="margin-bottom:10px">Save</button>
+        ${item ? '<button class="btn btn-full" id="te-del" style="color:var(--red);margin-bottom:20px">Delete</button>' : ''}
+      </div>
+    </div>`;
+  const q = id => overlay.querySelector(id);
+  q('#te-close').onclick = () => overlay.remove();
+  q('#te-rec').onchange = () => { q('#te-end-wrap').style.display = q('#te-rec').checked ? '' : 'none'; };
+  q('#te-save').onclick = async () => {
+    const amtRaw = q('#te-amt').value.trim();
+    const rec = {
+      taxYear: Number(q('#te-ty').value), date: q('#te-date').value, supplier: q('#te-sup').value.trim(),
+      description: q('#te-desc').value.trim(), category: q('#te-cat').value,
+      amount: amtRaw === '' ? null : Number(amtRaw), origAmount: q('#te-orig').value.trim(),
+      businessPct: Math.max(0, Math.min(100, Number(q('#te-pct').value) || 0)),
+      recurringMonthly: q('#te-rec').checked, endDate: q('#te-rec').checked ? q('#te-end').value : '',
+      ref: q('#te-ref').value.trim(), receiptFile: q('#te-file').value.trim(), notes: q('#te-notes').value.trim(),
+      needsCheck: q('#te-check').checked,
+    };
+    if (!rec.supplier) { showToast('Add a supplier'); return; }
+    let id;
+    if (item) { id = item.id; await db.taxExpenses.update(id, rec); }
+    else id = await db.taxExpenses.add({ ...rec, createdAt: new Date().toISOString() });
+    queueWrite('taxExpenses', id).catch(() => {});
+    overlay.remove();
+    onSaved && onSaved();
+  };
+  if (item) q('#te-del').onclick = async () => {
+    if (!confirm('Delete this expense?')) return;
+    await db.taxExpenses.delete(item.id);
+    queueDelete('taxExpenses', item.id).catch(() => {});
+    overlay.remove();
+    onSaved && onSaved();
+  };
+}
+
 
 // Confirm which charity donations in a tax year were gift-aided. The list is
 // rebuilt live from donations + charity/gifts transactions; ticks are persisted
@@ -7750,7 +8013,7 @@ async function renderSettings() {
         </div>
       </div>
       ${syncSection}
-      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 20 Dec 2026 at 10:42 GMT (v117)</div>
+      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 21 Dec 2026 at 08:59 GMT (v118)</div>
     </div>
   `;
   viewContainer.querySelector('#savings-target-row').onclick = () => openSavingsSheet();
@@ -8598,7 +8861,7 @@ init().catch(console.error);
     'breakdown', 'recurring', 'extraIncomes', 'distributions', 'netWealth',
     'mortgageFree', 'helpToBuy', 'investments', 'charity', 'pension',
     'bankGilulu', 'householdBills', 'accounts', 'yearlyTrends', 'import',
-    'taxReturns', 'moneyFriendOwe', 'groupTrips', 'tripDetail', 'bankImport',
+    'taxReturns', 'taxExpenses', 'moneyFriendOwe', 'groupTrips', 'tripDetail', 'bankImport',
   ]);
   let startX = 0, startY = 0, tracking = false;
   viewContainer.addEventListener('touchstart', e => {

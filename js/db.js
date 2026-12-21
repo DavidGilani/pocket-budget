@@ -87,6 +87,12 @@ db.version(10).stores({
   transactions: '++id, date, categoryId, type, distributionId, syncStatus, bankTransactionId, bankFingerprint',
 });
 
+// v11: business expenses for Self Assessment (consultancy), one row per receipt
+// or per recurring monthly cost, filed against the tax year it is claimed in.
+db.version(11).stores({
+  taxExpenses: '++id, taxYear, date',
+});
+
 const SEED_CATEGORIES = [
   { id:1,  name:'Transportation',          icon:'🚗', colour:'#607D8B', isIncome:false, sortOrder:1,  isArchived:false, legacyId:24 },
   { id:2,  name:'Food / house shop',       icon:'🛒', colour:'#8D6E63', isIncome:false, sortOrder:2,  isArchived:false, legacyId:1  },
