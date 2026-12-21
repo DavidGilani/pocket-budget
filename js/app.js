@@ -2751,9 +2751,11 @@ async function renderTaxExpenses() {
       const data = JSON.parse(await f.text());
       const list = Array.isArray(data) ? data : (data.taxExpenses || []);
       const existing = await db.taxExpenses.toArray();
-      const key = x => `${x.taxYear}|${x.date}|${(x.supplier || '').toLowerCase()}|${x.ref || ''}|${x.description || ''}`;
-      const have = new Set(existing.map(key));
-      let added = 0;
+      // Match on supplier + reference (or supplier + description when there is
+      // no reference), so a corrected file updates rows instead of duplicating.
+      const key = x => `${(x.supplier || '').toLowerCase()}|${x.ref || x.description || ''}`;
+      const have = new Map(existing.map(x => [key(x), x]));
+      let added = 0, updated = 0;
       for (const raw of list) {
         const rec = {
           taxYear: Number(raw.taxYear) || ty, date: raw.date || '', supplier: raw.supplier || '',
@@ -2764,12 +2766,18 @@ async function renderTaxExpenses() {
           receiptFile: raw.receiptFile || '', notes: raw.notes || '', needsCheck: !!raw.needsCheck,
           createdAt: new Date().toISOString(),
         };
-        if (have.has(key(rec))) continue;
+        const old = have.get(key(rec));
+        if (old) {
+          const { createdAt, ...changes } = rec;
+          await db.taxExpenses.update(old.id, changes);
+          queueWrite('taxExpenses', old.id).catch(() => {});
+          updated++; continue;
+        }
         const id = await db.taxExpenses.add(rec);
         queueWrite('taxExpenses', id).catch(() => {});
-        have.add(key(rec)); added++;
+        have.set(key(rec), { ...rec, id }); added++;
       }
-      showToast(`${added} expense${added === 1 ? '' : 's'} imported${list.length - added ? `, ${list.length - added} already there` : ''}`, 3500);
+      showToast(`${added} added${updated ? `, ${updated} updated` : ''}`, 3500);
       renderTaxExpenses();
     } catch (e) {
       showToast('Import failed: ' + e.message, 4000);
@@ -8013,7 +8021,7 @@ async function renderSettings() {
         </div>
       </div>
       ${syncSection}
-      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 21 Dec 2026 at 08:59 GMT (v118)</div>
+      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 21 Dec 2026 at 09:10 GMT (v119)</div>
     </div>
   `;
   viewContainer.querySelector('#savings-target-row').onclick = () => openSavingsSheet();
