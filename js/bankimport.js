@@ -364,6 +364,7 @@ export function cutoffFrom(meta) {
 // they don't each repeat the Firestore reads and matching work.
 let reviewableInFlight = null;
 export function fetchReviewable() {
+  if (!auth.currentUser) return fetchReviewableUncached();   // don't share a signed-out (empty) result
   if (!reviewableInFlight) reviewableInFlight = fetchReviewableUncached().finally(() => { reviewableInFlight = null; });
   // Re-check rows actioned while a shared fetch was already running.
   return reviewableInFlight.then(r => ({ ...r, items: r.items.filter(i => !actionedIds.has(String(i.id))) }));

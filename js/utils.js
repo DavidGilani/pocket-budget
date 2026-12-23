@@ -130,6 +130,8 @@ export function on(target, event, handler) {
   return () => target.removeEventListener(event, handler);
 }
 
+// Pass the freshly drawn screen element as `target`, never the persistent #view
+// container: listeners there are never removed and pile up on every render.
 export function delegate(target, event, sel, handler) {
   target.addEventListener(event, e => {
     const found = e.target.closest(sel);

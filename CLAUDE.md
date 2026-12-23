@@ -54,6 +54,13 @@ across their date range so they don't distort any single day.
   is an optional cloud mirror for multi-device sync, not the source of truth.
 
 ## Navigation & UI patterns
+- **Never `delegate(viewContainer, …)`.** `#view` persists between screens, so
+  each render would add another listener (v119 opened one stacked editor per past
+  visit, so ✓ had to be tapped repeatedly). Attach to the screen's own element.
+- **Close sheets after the local save; never `await queueWrite`/`queueDelete`** in
+  a UI handler. Firestore confirms only once the server answers, which can be
+  never on a poor connection. Repeat taps on `*-save` / `*-del` / `*-delete`
+  buttons inside a sheet are ignored for 700 ms, so keep to those id endings.
 - `navigate(view, params, isBack)` drives all screen changes; `renderView` is a
   `switch` over view keys → `render<View>()`. A `navStack` records history so the
   top-left back button (`goBack()`) returns where the user actually came from
@@ -108,7 +115,9 @@ once wiped real transactions on another device. Rules:
   and the uploader filters them out — keep those guards.
 - On edit/delete of a distribution, delete its children **locally only**.
 - `ensureDistributionChildren()` (non-destructive; runs every app open) and
-  `regenerateAllDistributionChildren()` (post-sync) rebuild missing children.
+  `regenerateAllDistributionChildren()` (post-sync) rebuild missing children;
+  the latter also rebuilds any set without exactly one child per day. Always go
+  through `rebuildDistributionChildren(id)` (atomic).
   The post-sync rebuild is **incremental**: it stores a signature of each
   distribution's child-affecting fields in localStorage (`pl.distChildSigs`) and
   only rebuilds distributions whose signature changed or whose children are
@@ -170,6 +179,9 @@ The real database holds tens of thousands of transactions; test against
 - `renderView` is race-safe: each render has a sequence number, a stale render
   can't overwrite a newer view, the spinner only shows after 150 ms, and it
   dispatches `pl:rendered` (detail = view) when done. Keep that when editing it.
+- Dexie's `.filter()` walks a cursor row by row. For a range, read it with
+  `.toArray()` and filter the array. Use `calcRollingBalances(dates)` for several
+  balances at once (one read) instead of looping `calcRollingBalance`.
 - `fetchReviewable()` (bankimport.js) de-duplicates concurrent calls — the
   Balance stack and Bank transactions page share one Firestore read.
 - Bank of Gilulu balances come from `bgSeries(txs, ratePeriods, toDate)` — one

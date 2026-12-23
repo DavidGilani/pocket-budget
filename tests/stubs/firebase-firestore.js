@@ -16,7 +16,8 @@ export async function getDocs(q) {
   return { docs, empty: docs.length === 0, size: docs.length };
 }
 export async function getDoc(r) { const v = store.get(r.path); return { exists: () => !!v, data: () => v }; }
-export function setDoc(r, data, opts) { const prev = store.get(r.path) || {}; store.set(r.path, opts?.merge ? { ...prev, ...data } : { ...data }); return Promise.resolve(); }
+// window.__fsHang simulates a slow/offline connection: writes never acknowledge.
+export function setDoc(r, data, opts) { if (window.__fsHang) return new Promise(() => {}); const prev = store.get(r.path) || {}; store.set(r.path, opts?.merge ? { ...prev, ...data } : { ...data }); return Promise.resolve(); }
 export async function deleteDoc(r) { store.delete(r.path); }
 export function writeBatch() { return { set() {}, delete() {}, commit: async () => {} }; }
 export function serverTimestamp() { return null; }

@@ -2,7 +2,7 @@
 
 import { db, initDB, getSetting, setSetting } from './db.js';
 import { fmt, fmtDate, fmtDateShort, dayName, today, isoDate, addDays, diffDays, cycleForDate, monthlyEquivalent, dailyEquivalent, delegate } from './utils.js';
-import { calcRollingBalance, calcProjectedBalances, getCurrentCycle, getCycleForDate, calcDailyAllowance, getCycleBreakdown, generateDistributionChildren, getSavingsTarget } from './engine.js';
+import { calcRollingBalance, calcRollingBalances, getVariableTransactions, calcProjectedBalances, getCurrentCycle, getCycleForDate, calcDailyAllowance, getCycleBreakdown, generateDistributionChildren, getSavingsTarget } from './engine.js';
 import { signInWithGoogle, handleRedirectResult, signOutUser, auth } from './firebase.js';
 import { initSync, queueWrite, queueDelete, syncState, onSync, pullFromFirestore, uploadAllToFirestore, flushSyncQueue, getPendingSyncCount, downloadAllFromCloud, getCloudCounts, pingFirestore, getLastUploadReport } from './sync.js';
 import { fetchReviewable, proposeForItem, confirmImport, ignoreImport, loadLearnedRules, upsertLearnedRule, processAutoAccepts, isAutoAcceptOn, setImportCutoff, findPossibleDuplicate, requestBankPullNow, waitForBankPull, addIgnoreRule, fingerprintFor, markImported, spendDateFor, recentAutoSkips, loadIgnoreRules, removeIgnoreRule, IGNORE_AMOUNT_TOLERANCE_PCT } from './bankimport.js';
@@ -140,6 +140,24 @@ async function renderView(view) {
   document.dispatchEvent(new CustomEvent('pl:rendered', { detail: view }));
 }
 
+// Ignore an accidental repeat tap on the same save/delete button. The first tap
+// closes the sheet a moment later; a second one landing in between would save
+// (or add) the same thing twice.
+let lastTap = { btn: null, at: 0 };
+document.addEventListener('click', e => {
+  const btn = e.target.closest?.('.sheet-overlay button[id$="-save"], .sheet-overlay button[id$="-del"], .sheet-overlay button[id$="-delete"]');
+  if (!btn) return;
+  const now = performance.now();
+  if (lastTap.btn === btn && now - lastTap.at < 700) { e.stopPropagation(); e.preventDefault(); return; }
+  lastTap = { btn, at: now };
+}, true);
+
+// Chart.js keeps every chart alive until it's destroyed, even once its canvas
+// has left the page, so release the old screen's charts whenever it's redrawn.
+new MutationObserver(() => {
+  for (const c of Object.values(window.Chart?.instances ?? {})) if (!c.canvas?.isConnected) c.destroy();
+}).observe(viewContainer, { childList: true });
+
 function showToast(msg, ms = 2200) {
   const old = document.querySelector('.toast');
   if (old) old.remove();
@@ -250,35 +268,55 @@ const distSig = d => [d.startDate, d.endDate, d.totalAmount, !!d.isIncome, d.cat
 function loadDistSigs() { try { return JSON.parse(localStorage.getItem(DIST_SIG_KEY) || '{}'); } catch { return {}; } }
 function saveDistSigs(sigs) { try { localStorage.setItem(DIST_SIG_KEY, JSON.stringify(sigs)); } catch {} }
 
+// Replace one distribution's daily entries in a single transaction, re-reading
+// the parent first, so overlapping rebuilds/saves can't leave doubles or gaps.
+function rebuildDistributionChildren(distId) {
+  return db.transaction('rw', db.transactions, db.distributions, async () => {
+    const dist = await db.distributions.get(distId);
+    await db.transactions.where('distributionId').equals(distId).delete();
+    if (!dist?.startDate || !dist.endDate) return 0;
+    const children = generateDistributionChildren(dist);
+    if (children.length) await db.transactions.bulkAdd(children);
+    return children.length;
+  });
+}
+
+// Returns how many distributions needed attention (0 = nothing changed).
 async function regenerateAllDistributionChildren() {
-  const dists = await db.distributions.toArray();
   const oldSigs = loadDistSigs();
-  const withChildren = new Set(await db.transactions.orderBy('distributionId').uniqueKeys());
+  const { dists, counts, withChildren } = await db.transaction('r', db.transactions, db.distributions, async () => {
+    const dists = await db.distributions.toArray();
+    const [withChildren, counts] = await Promise.all([
+      db.transactions.orderBy('distributionId').uniqueKeys(),
+      Promise.all(dists.map(d => db.transactions.where('distributionId').equals(d.id).count())),
+    ]);
+    return { dists, counts, withChildren: new Set(withChildren) };
+  });
   const live = new Set();
   const sigs = {};
   const changed = [];
-  for (const d of dists) {
-    if (!d.id || !d.startDate || !d.endDate) continue;
+  dists.forEach((d, i) => {
+    if (!d.id || !d.startDate || !d.endDate) return;
     live.add(d.id);
     sigs[d.id] = distSig(d);
-    if (oldSigs[d.id] !== sigs[d.id] || !withChildren.has(d.id)) changed.push(d);
-  }
+    // One entry per day is expected. Fewer (one was overwritten by a synced
+    // record that happened to share its id) or more (a save that ran twice)
+    // would quietly skew the budget, so either triggers a rebuild.
+    const expected = Math.max(0, diffDays(d.startDate, d.endDate) + 1);
+    if (oldSigs[d.id] !== sigs[d.id] || counts[i] !== expected) changed.push(d);
+  });
   const orphans = [...withChildren].filter(id => id != null && !live.has(id));
   if (orphans.length) await db.transactions.where('distributionId').anyOf(orphans).delete();
-  for (const d of changed) {
-    await db.transactions.where('distributionId').equals(d.id).delete();
-    const children = generateDistributionChildren(d);
-    if (children.length) await db.transactions.bulkAdd(children);
-  }
+  for (const d of changed) await rebuildDistributionChildren(d.id);
   saveDistSigs(sigs);
+  return changed.length + orphans.length;
 }
 
 // Non-destructive self-heal: make sure every distribution still has its daily
-// child transactions. regenerateAllDistributionChildren() only runs as a signed-
-// in post-pull step, so if a sync tombstone or an interrupted rebuild wiped a
-// big expense's children, it would silently stop counting against the budget.
-// This runs on every app open (online or offline) and only recreates what's
-// missing, so nothing is disturbed when everything is already intact.
+// child transactions, so a big expense never silently stops counting against
+// the budget. Runs on every app open (online or offline) before the first
+// render and only recreates what's missing entirely; partial or doubled sets are
+// put right by regenerateAllDistributionChildren() just after the app opens.
 async function ensureDistributionChildren() {
   const dists = await db.distributions.toArray();
   // One index read for every distribution that has children, rather than a
@@ -286,8 +324,7 @@ async function ensureDistributionChildren() {
   const withChildren = new Set(await db.transactions.orderBy('distributionId').uniqueKeys());
   for (const dist of dists) {
     if (!dist.id || !dist.startDate || !dist.endDate || withChildren.has(dist.id)) continue;
-    const children = generateDistributionChildren(dist);
-    if (children.length) await db.transactions.bulkAdd(children);
+    await rebuildDistributionChildren(dist.id);
   }
 }
 
@@ -325,6 +362,7 @@ async function renderBalance() {
     }
   }
 
+  if (state.view !== 'balance') return;   // background refresh finished after moving on
   viewContainer.innerHTML = `
     <div class="balance-screen ${todayBal < 0 ? 'negative' : ''}" style="position:relative">
       ${pendingCount > 0 ? `<div class="sync-banner">${pendingCount} change${pendingCount > 1 ? 's' : ''} pending sync</div>` : ''}
@@ -518,7 +556,7 @@ async function openEntry(type, existingTxn = null, existingDist = null, forceDis
 
   let titleText;
   if (existingDist) titleText = `Edit ${type === 'income' ? 'Extra Income' : 'Big Expense'}`;
-  else titleText = `${existingTxn ? 'Edit' : 'Add'} ${type === 'income' ? 'Income' : 'Expense'}`;
+  else titleText = `${existingTxn?.id ? 'Edit' : 'Add'} ${type === 'income' ? 'Income' : 'Expense'}`;
 
   const dOn = state.entryDistribute;
 
@@ -583,6 +621,7 @@ async function openEntry(type, existingTxn = null, existingDist = null, forceDis
     </div>
   `;
 
+  closeEntry();   // never stack two entry sheets (e.g. a double tap on a row)
   document.body.appendChild(overlay);
   overlay.addEventListener('click', e => { if (e.target === overlay) closeEntry(); });
   overlay.querySelector('#entry-close').onclick = closeEntry;
@@ -640,16 +679,17 @@ async function openEntry(type, existingTxn = null, existingDist = null, forceDis
     });
   };
   overlay.querySelector('#entry-note').oninput = e => { state.entryNote = e.target.value; };
-  overlay.querySelector('#entry-save').onclick = () => saveEntry(overlay);
+  overlay.querySelector('#entry-save').onclick = saveEntry;
   overlay.querySelector('#entry-delete')?.addEventListener('click', async () => {
     if (!confirm('Delete this and all its daily entries?')) return;
     // Child transactions are regenerated locally and never uploaded — deleting
     // them locally only (no Firestore tombstones, which would collide with real
     // transaction ids on other devices).
-    await db.transactions.where('distributionId').equals(state.entryDistId).delete();
-    await db.distributions.delete(state.entryDistId);
-    await queueDelete('distributions', state.entryDistId);
-    closeEntry(); await refreshAfterEntry(); showToast('Deleted');
+    const distId = state.entryDistId;
+    await db.transactions.where('distributionId').equals(distId).delete();
+    await db.distributions.delete(distId);
+    queueDelete('distributions', distId).catch(() => {});
+    closeEntry(); showToast('Deleted'); await refreshAfterEntry();
   });
 
   if (state.entryCategory) setupNoteAutocomplete(overlay);
@@ -813,7 +853,8 @@ async function setupNoteAutocomplete(overlay) {
 
   const cutoff = addDays(today(), -365);
   const pastTxns = await db.transactions
-    .filter(t => t.categoryId === state.entryCategory && t.note && t.note.trim() && t.date >= cutoff)
+    .where('categoryId').equals(state.entryCategory)
+    .filter(t => t.note && t.note.trim() && t.date >= cutoff)
     .toArray();
   const freq = {};
   for (const t of pastTxns) { const n = t.note.trim(); freq[n] = (freq[n] ?? 0) + 1; }
@@ -827,115 +868,120 @@ async function setupNoteAutocomplete(overlay) {
     ).join('');
   }
 
-  noteInput.addEventListener('focus', refresh);
-  const existingInput = noteInput.oninput;
+  // Assigned (not added) handlers: this runs again each time the category changes.
+  noteInput.onfocus = refresh;
   noteInput.oninput = e => { state.entryNote = e.target.value; refresh(); };
-  delegate(suggestEl, 'click', '.note-chip', (e, el) => {
+  suggestEl.onclick = e => {
+    const el = e.target.closest('.note-chip');
+    if (!el) return;
     noteInput.value = el.dataset.note;
     state.entryNote = el.dataset.note;
     suggestEl.innerHTML = '';
     noteInput.blur();
-  });
+  };
   refresh();
 }
 
 function closeEntry() {
-  const overlay = document.getElementById('entry-overlay');
-  if (overlay) overlay.remove();
+  document.querySelectorAll('#entry-overlay').forEach(o => o.remove());
 }
 
+// Redraw whichever screen the entry sheet was opened from, keeping its place.
 async function refreshAfterEntry() {
-  if (state.view === 'balance') await renderBalance();
-  else if (state.view === 'transactions') await renderTransactions();
-  else if (state.view === 'distributions') await renderDistributions();
-  else if (state.view === 'extraIncomes') await renderExtraIncomes();
-  else if (state.view === 'bankImport') await renderBankImport();
+  scrollPositions[state.view] = viewContainer.scrollTop;
+  await renderView(state.view);
 }
 
-async function saveEntry(overlay) {
-  const amount = state.entryPence / 100;
-  if (!amount || amount <= 0) { showToast('Enter an amount'); return; }
+let entrySaving = false;
+async function saveEntry() {
+  if (entrySaving) return;
+  entrySaving = true;
+  try {
+    await saveEntryLocally();
+  } catch (e) {
+    console.error('save failed', e);
+    showToast('Couldn\'t save that – please try again');
+  } finally {
+    entrySaving = false;
+  }
+}
 
-  if (state.entryDistribute) {
-    // Save as a distribution (big expense / extra income) spread across a range
-    const description = (state.entryNote || '').trim();
-    if (!description) { showToast('Add a description'); return; }
-    if (!state.entryEndDate || state.entryEndDate < state.entryDate) {
-      showToast('End date must be after start date'); return;
-    }
-    const isIncome = state.entryType === 'income';
-    let categoryId = state.entryCategory;
-    if (!categoryId && !isIncome) categoryId = 28; // Misc
-    const distData = {
-      description, totalAmount: amount, categoryId,
-      startDate: state.entryDate, endDate: state.entryEndDate,
-      isIncome, isFinished: state.entryEndDate < today(),
-    };
-    // Drop old daily children locally only — they're never synced, so writing
-    // Firestore delete tombstones would collide with real transaction ids.
-    if (state.entryDistId) {
-      await db.transactions.where('distributionId').equals(state.entryDistId).delete();
-    }
-    // Converting a plain transaction into a distribution — remove the original.
-    if (state.entryEditId) {
-      await db.transactions.delete(state.entryEditId);
-      queueDelete('transactions', state.entryEditId).catch(() => {});
-    }
-    // If this came from a card import, stamp the distribution so it's traceable
-    // and won't be re-imported.
-    if (state.entryImportItem) {
-      const it = state.entryImportItem;
-      distData.bankTransactionId = it.bankTransactionId ? String(it.bankTransactionId) : null;
-      distData.bankFingerprint = fingerprintFor(it);
-      distData.bankDate = it.date;   // bank's own date, for matching its settled version
-      distData.bankStatus = it.bankStatus || 'booked';
-    }
-    let distId;
-    if (state.entryDistId) { await db.distributions.update(state.entryDistId, distData); distId = state.entryDistId; }
-    else { distId = await db.distributions.add(distData); }
-    await queueWrite('distributions', distId);
-    const children = generateDistributionChildren({ ...distData, id: distId });
-    await db.transactions.bulkAdd(children);
-    // Children are regenerated locally on every device — not queued for upload.
-    if (state.entryImportItem) { await markImported(state.entryImportItem.id, distId); state.entryImportItem = null; }
-    showToast(state.entryDistId ? 'Updated' : `Created ${children.length} daily entries`);
-  } else {
-    // Save as a single transaction
-    if (!state.entryCategory && state.entryType === 'expense') state.entryCategory = 28;
-    // Converting a distribution back into a single transaction — remove it.
-    if (state.entryDistId) {
-      await db.transactions.where('distributionId').equals(state.entryDistId).delete();
-      await db.distributions.delete(state.entryDistId);
-      await queueDelete('distributions', state.entryDistId);
-    }
-    const finalAmount = state.entryType === 'expense' ? -amount : amount;
-    const txn = {
-      date: state.entryDate, amount: finalAmount, categoryId: state.entryCategory,
-      note: (state.entryNote || '').trim(), type: state.entryType, distributionId: null,
-      createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), syncStatus: 'pending',
-    };
-    // Stamp bank fields if this single transaction came from a card import.
-    if (state.entryImportItem) {
-      const it = state.entryImportItem;
-      txn.bankTransactionId = it.bankTransactionId ? String(it.bankTransactionId) : null;
-      txn.bankFingerprint = fingerprintFor(it);
-      txn.bankDate = it.date;   // bank's own date, for matching its settled version
-      txn.bankStatus = it.bankStatus || 'booked';
-      txn.source = 'truelayer';
-    }
-    if (state.entryEditId) {
-      await db.transactions.update(state.entryEditId, { ...txn, updatedAt: new Date().toISOString() });
-      queueWrite('transactions', state.entryEditId).catch(() => {});
-      showToast('Transaction updated');
-    } else {
-      const newId = await db.transactions.add(txn);
-      queueWrite('transactions', newId).catch(() => {});
-      if (state.entryImportItem) { await markImported(state.entryImportItem.id, newId); state.entryImportItem = null; }
-      showToast('Saved');
-    }
+// Everything here is saved on the device first; the sheet closes as soon as that
+// is done. Cloud writes are sent without waiting: Firestore only confirms them
+// once the server answers, which on a slow connection left the sheet stuck open.
+async function saveEntryLocally() {
+  // Read the form's state up front, so nothing opened later can change it.
+  const { entryDistribute, entryType, entryDate, entryEndDate, entryDistId, entryEditId, entryImportItem: imp } = state;
+  const amount = state.entryPence / 100;
+  const note = (state.entryNote || '').trim();
+  const isIncome = entryType === 'income';
+  if (!amount || amount <= 0) { showToast('Enter an amount'); return; }
+  if (entryDistribute) {
+    if (!note) { showToast('Add a description'); return; }
+    if (!entryEndDate || entryEndDate < entryDate) { showToast('End date must be after start date'); return; }
+  }
+  const categoryId = state.entryCategory || (isIncome ? state.entryCategory : 28); // Misc
+
+  // Bank details: from the card import being logged, else carried over when a
+  // record is converted between single and spread, so its settled version is
+  // still recognised.
+  const original = entryEditId ? await db.transactions.get(entryEditId)
+    : entryDistId ? await db.distributions.get(entryDistId) : null;
+  const bank = {};
+  if (imp) {
+    bank.bankTransactionId = imp.bankTransactionId ? String(imp.bankTransactionId) : null;
+    bank.bankFingerprint = fingerprintFor(imp);
+    bank.bankDate = imp.date;   // bank's own date, for matching its settled version
+    bank.bankStatus = imp.bankStatus || 'booked';
+  } else if (original?.bankFingerprint) {
+    for (const k of ['bankTransactionId', 'bankFingerprint', 'bankDate', 'bankStatus']) if (original[k] !== undefined) bank[k] = original[k];
   }
 
+  let savedId, toast;
+  if (entryDistribute) {
+    // A distribution (big expense / extra income) spread across a range. Daily
+    // children are never synced: they're replaced locally only (see CLAUDE.md).
+    const distData = {
+      description: note, totalAmount: amount, categoryId,
+      startDate: entryDate, endDate: entryEndDate,
+      isIncome, isFinished: entryEndDate < today(), ...bank,
+    };
+    let days = 0;
+    await db.transaction('rw', db.transactions, db.distributions, async () => {
+      // Converting a plain transaction into a distribution — remove the original.
+      if (entryEditId) await db.transactions.delete(entryEditId);
+      if (entryDistId) { await db.distributions.update(entryDistId, distData); savedId = entryDistId; }
+      else savedId = await db.distributions.add(distData);
+      days = await rebuildDistributionChildren(savedId);
+    });
+    if (entryEditId) queueDelete('transactions', entryEditId).catch(() => {});
+    queueWrite('distributions', savedId).catch(() => {});
+    toast = entryDistId ? 'Updated' : `Created ${days} daily entries`;
+  } else {
+    const now = new Date().toISOString();
+    const txn = {
+      date: entryDate, amount: isIncome ? amount : -amount, categoryId,
+      note, type: entryType, distributionId: null,
+      updatedAt: now, syncStatus: 'pending', ...bank,
+    };
+    if (bank.bankFingerprint) txn.source = 'truelayer';
+    await db.transaction('rw', db.transactions, db.distributions, async () => {
+      // Converting a distribution back into a single transaction — remove it.
+      if (entryDistId) {
+        await db.transactions.where('distributionId').equals(entryDistId).delete();
+        await db.distributions.delete(entryDistId);
+      }
+      if (entryEditId) { await db.transactions.update(entryEditId, txn); savedId = entryEditId; }
+      else savedId = await db.transactions.add({ ...txn, createdAt: now });
+    });
+    if (entryDistId) queueDelete('distributions', entryDistId).catch(() => {});
+    queueWrite('transactions', savedId).catch(() => {});
+    toast = entryEditId ? 'Transaction updated' : 'Saved';
+  }
+  if (imp) { markImported(imp.id, savedId).catch(() => {}); state.entryImportItem = null; }
+
   closeEntry();
+  showToast(toast);
   await refreshAfterEntry();
 }
 
@@ -952,17 +998,11 @@ async function renderTransactions() {
   const query = state.txnSearchQuery.toLowerCase();
   const searchAll = state.txnSearchAll && query.length > 0;
 
-  let txns;
-  if (searchAll) {
-    txns = await db.transactions
-      .filter(t => ['expense', 'income', 'distributed_expense', 'distributed_income'].includes(t.type))
-      .toArray();
-  } else {
-    txns = await db.transactions
-      .where('date').between(monthStart, monthEnd, true, true)
-      .filter(t => ['expense', 'income', 'distributed_expense', 'distributed_income'].includes(t.type))
-      .toArray();
-  }
+  // The all-time search has to read every row; the plain read is much quicker
+  // than a Dexie .filter(), which steps through them one at a time.
+  let txns = searchAll
+    ? (await db.transactions.toArray()).filter(t => ['expense', 'income', 'distributed_expense', 'distributed_income'].includes(t.type))
+    : await getVariableTransactions(monthStart, monthEnd);
   txns.sort((a, b) => b.date.localeCompare(a.date) || b.id - a.id);
 
   const cats = await db.categories.toArray();
@@ -1010,6 +1050,7 @@ async function renderTransactions() {
     </div>
   `;
 
+  if (state.view !== 'transactions') return;   // moved on while a slow search was running
   viewContainer.innerHTML = `
     <div class="transactions-screen">
       <div class="screen-header">
@@ -1028,7 +1069,7 @@ async function renderTransactions() {
       </button>` : `<div style="padding:8px 16px;font-size:13px;color:var(--text-2);background:var(--card);border-bottom:1px solid var(--border)">Searching all transactions (${txns.length} found)</div>`}
       <div class="search-bar">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#999" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <input type="text" id="txn-search" placeholder="Search transactions..." value="${state.txnSearchQuery}" style="flex:1;border:none;outline:none;font-size:15px;background:none" autocomplete="off" autocorrect="off" autocapitalize="off">
+        <input type="text" id="txn-search" placeholder="Search transactions..." value="${escHtml(state.txnSearchQuery)}" style="flex:1;border:none;outline:none;font-size:15px;background:none" autocomplete="off" autocorrect="off" autocapitalize="off">
         <label style="display:flex;align-items:center;gap:4px;font-size:12px;color:var(--text-2);white-space:nowrap;cursor:pointer;padding-left:6px">
           <input type="checkbox" id="txn-search-all" ${state.txnSearchAll ? 'checked' : ''} style="accent-color:var(--blue)"> All
         </label>
@@ -1080,6 +1121,7 @@ async function renderTransactions() {
     state.txnSearchQuery = e.target.value;
     clearTimeout(_searchTimer);
     _searchTimer = setTimeout(async () => {
+      if (state.view !== 'transactions') return;   // moved on before it fired
       await renderTransactions();
       const inp = viewContainer.querySelector('#txn-search');
       if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
@@ -1106,11 +1148,15 @@ async function renderTransactions() {
     const row = el.closest('.txn-row');
     const id = Number(row?.dataset.txnId);
     if (!id) return;
+    // One day of a spread item can't be deleted on its own (it would only come
+    // back), and must never be sent to the cloud as a delete: its id can belong
+    // to a real transaction on another device.
+    if ((await db.transactions.get(id))?.distributionId) { showToast('Open the big expense or extra income to delete it'); renderTransactions(); return; }
     await db.transactions.delete(id);
-    await queueDelete('transactions', id);
+    queueDelete('transactions', id).catch(() => {});
     renderTransactions();
   });
-  delegate(txnScreen, 'click', '.day-add-btn', (e, el) => { state.entryDate = el.dataset.date; openEntry('expense'); });
+  delegate(txnScreen, 'click', '.day-add-btn', (e, el) => { openEntry('expense', { amount: 0, date: el.dataset.date }); });
   addSwipeToDelete(txnScreen);
 }
 
@@ -1131,13 +1177,11 @@ async function showMonthPicker() {
   months.reverse();
 
   // Compute rolling balance (budget left) for each month – the single source of truth
-  const balances = await Promise.all(months.map(async mk => {
+  const balances = (await calcRollingBalances(months.map(mk => {
     const [y, m] = mk.split('-').map(Number);
-    const monthEnd = `${y}-${String(m).padStart(2,'0')}-${String(new Date(y, m, 0).getDate()).padStart(2,'0')}`;
-    const effectiveDate = todayStr < monthEnd ? todayStr : monthEnd;
-    const { balance } = await calcRollingBalance(effectiveDate);
-    return balance;
-  }));
+    const monthEnd = `${mk}-${String(new Date(y, m, 0).getDate()).padStart(2, '0')}`;
+    return todayStr < monthEnd ? todayStr : monthEnd;
+  }))).map(b => b.balance);
 
   const overlay = document.createElement('div');
   overlay.className = 'sheet-overlay';
@@ -1567,7 +1611,7 @@ async function openRecurringEditor(id, type) {
         <button class="sheet-close" id="rec-close">✕</button>
       </div>
       <div class="sheet-body" style="padding:16px">
-        <div class="form-group"><label class="form-label">Description</label><input class="form-input" id="rec-desc" type="text" value="${item?.description ?? ''}" placeholder="e.g. Netflix"></div>
+        <div class="form-group"><label class="form-label">Description</label><input class="form-input" id="rec-desc" type="text" value="${escHtml(item?.description)}" placeholder="e.g. Netflix"></div>
         <div class="form-group"><label class="form-label">Amount (£)</label><input class="form-input" id="rec-amount" type="number" step="0.01" min="0" value="${item?.amount ?? ''}" placeholder="0.00"></div>
         <div class="form-group"><label class="form-label">Frequency</label><select class="form-select" id="rec-freq"><option value="monthly" ${(item?.frequency ?? 'monthly') === 'monthly' ? 'selected' : ''}>Monthly</option><option value="yearly" ${item?.frequency === 'yearly' ? 'selected' : ''}>Yearly</option><option value="quarterly" ${item?.frequency === 'quarterly' ? 'selected' : ''}>Quarterly</option></select></div>
         <div class="form-group"><label class="form-label">Start date</label><input class="form-input" id="rec-start" type="date" value="${item?.startDate ?? today()}"></div>
@@ -1585,8 +1629,8 @@ async function openRecurringEditor(id, type) {
   if (item) {
     overlay.querySelector('#rec-del').onclick = async () => {
       if (!confirm('Delete this item?')) return;
-      if (isExpense) { await db.recurringExpenses.delete(id); await queueDelete('recurringExpenses', id); }
-      else { await db.recurringIncome.delete(id); await queueDelete('recurringIncome', id); }
+      if (isExpense) { await db.recurringExpenses.delete(id); queueDelete('recurringExpenses', id).catch(() => {}); }
+      else { await db.recurringIncome.delete(id); queueDelete('recurringIncome', id).catch(() => {}); }
       overlay.remove(); renderRecurring();
     };
   }
@@ -1600,12 +1644,12 @@ async function openRecurringEditor(id, type) {
     if (isExpense) {
       const shared = item?.isShared ?? false;
       const data = { description: desc, amount, frequency: freq, isShared: shared, sharePercent: 50, startDate: start, endDate: end, isActive: true };
-      if (id) { await db.recurringExpenses.update(id, data); await queueWrite('recurringExpenses', id); }
-      else { const newId = await db.recurringExpenses.add(data); await queueWrite('recurringExpenses', newId); }
+      if (id) { await db.recurringExpenses.update(id, data); queueWrite('recurringExpenses', id).catch(() => {}); }
+      else { const newId = await db.recurringExpenses.add(data); queueWrite('recurringExpenses', newId).catch(() => {}); }
     } else {
       const data = { description: desc, amount, frequency: freq, startDate: start, endDate: end, isActive: true };
-      if (id) { await db.recurringIncome.update(id, data); await queueWrite('recurringIncome', id); }
-      else { const newId = await db.recurringIncome.add(data); await queueWrite('recurringIncome', newId); }
+      if (id) { await db.recurringIncome.update(id, data); queueWrite('recurringIncome', id).catch(() => {}); }
+      else { const newId = await db.recurringIncome.add(data); queueWrite('recurringIncome', newId).catch(() => {}); }
     }
     overlay.remove(); renderRecurring(); showToast(id ? 'Updated' : 'Saved');
   };
@@ -2397,8 +2441,8 @@ async function renderTaxReturns() {
 
   // Single extra-income entries. Exclude distribution children (they carry a
   // distributionId) so a spread income is counted once, via its parent below.
-  const allTxns = await db.transactions.toArray();
-  const singles = allTxns.filter(t => t.type === 'income' && !t.distributionId && t.categoryId === extraCatId);
+  const singles = await db.transactions.where('categoryId').equals(extraCatId)
+    .filter(t => t.type === 'income' && !t.distributionId).toArray();
 
   // Distributed extra incomes — counted once at their full total, dated at the
   // start of the range (when the money was received).
@@ -2585,7 +2629,10 @@ async function renderTaxReturns() {
     </div>
   `;
 
-  delegate(viewContainer, 'click', '.tax-entry-row', async (e, el) => {
+  // Listen on the freshly drawn screen, never on viewContainer itself: that one
+  // persists, so handlers would pile up and one tap would open several sheets.
+  const taxScreen = viewContainer.querySelector('.settings-screen');
+  delegate(taxScreen, 'click', '.tax-entry-row', async (e, el) => {
     const id = Number(el.dataset.id);
     const kind = el.dataset.kind;
     if (kind === 'dist') {
@@ -2595,9 +2642,9 @@ async function renderTaxReturns() {
       if (txn) await openEntry('income', txn);
     }
   });
-  delegate(viewContainer, 'click', '.tax-interest-btn', (e, el) => openTaxInterestEditor(Number(el.dataset.ty), renderTaxReturns));
-  delegate(viewContainer, 'click', '.tax-charity-btn', (e, el) => openTaxGiftAidEditor(Number(el.dataset.ty), renderTaxReturns));
-  delegate(viewContainer, 'click', '.tax-expenses-btn', (e, el) => navigate('taxExpenses', { taxExpYear: Number(el.dataset.ty) }));
+  delegate(taxScreen, 'click', '.tax-interest-btn', (e, el) => openTaxInterestEditor(Number(el.dataset.ty), renderTaxReturns));
+  delegate(taxScreen, 'click', '.tax-charity-btn', (e, el) => openTaxGiftAidEditor(Number(el.dataset.ty), renderTaxReturns));
+  delegate(taxScreen, 'click', '.tax-expenses-btn', (e, el) => navigate('taxExpenses', { taxExpYear: Number(el.dataset.ty) }));
 }
 
 // ── Business expenses (consultancy) ───────────────────────────────────────────
@@ -2722,7 +2769,7 @@ async function renderTaxExpenses() {
       <div style="text-align:center;padding:8px 20px 24px;color:var(--text-2);font-size:11px;line-height:1.5">Keep receipts for at least 5 years after the 31 January filing deadline. A personal record, not tax advice.</div>
     </div>`;
 
-  delegate(viewContainer, 'click', '.taxexp-row', async (e, el) => {
+  delegate(viewContainer.querySelector('.settings-screen'), 'click', '.taxexp-row', async (e, el) => {
     const x = await db.taxExpenses.get(Number(el.dataset.id));
     if (x) openTaxExpenseEditor(x, ty, renderTaxExpenses);
   });
@@ -3058,7 +3105,7 @@ async function openSnapshotEntry(accounts, latest) {
     if (!entries.length) { showToast('Enter at least one balance'); return; }
     await db.accountSnapshots.bulkAdd(entries);
     const saved = await db.accountSnapshots.where('date').equals(date).toArray();
-    await Promise.all(saved.slice(-entries.length).map(s => queueWrite('accountSnapshots', s.id)));
+    saved.slice(-entries.length).forEach(s => queueWrite('accountSnapshots', s.id).catch(() => {}));
     overlay.remove(); renderAccounts(); showToast(`Saved ${entries.length} balances`);
   };
 }
@@ -3219,7 +3266,7 @@ async function openSavingsSheet() {
       eOverlay.querySelector('#sav-e-del').onclick = async () => {
         if (!confirm('Delete this savings target?')) return;
         await db.savingsTargets.delete(target.id);
-        try { await queueDelete('savingsTargets', target.id); } catch {}
+        queueDelete('savingsTargets', target.id).catch(() => {});
         targets.splice(targets.indexOf(target), 1);
         eOverlay.remove(); renderTargetList();
       };
@@ -3233,11 +3280,11 @@ async function openSavingsSheet() {
       if (!startDate) { showToast('Enter a start date'); return; }
       if (isNew) {
         const id = await db.savingsTargets.add({ amount, startDate, endDate, createdAt: new Date().toISOString() });
-        try { await queueWrite('savingsTargets', id); } catch {}
+        queueWrite('savingsTargets', id).catch(() => {});
         targets.unshift(await db.savingsTargets.get(id));
       } else {
         await db.savingsTargets.update(target.id, { amount, startDate, endDate });
-        try { await queueWrite('savingsTargets', target.id); } catch {}
+        queueWrite('savingsTargets', target.id).catch(() => {});
         Object.assign(target, { amount, startDate, endDate });
         targets.sort((a, b) => b.startDate.localeCompare(a.startDate));
       }
@@ -3915,7 +3962,11 @@ async function openWealthSnapshotEditor(existingDate) {
       }
 
       // Save snapshot records
-      await db.accountSnapshots.filter(s => s.date === date).delete();
+      // Replaced rows get new ids, so the old ones must be deleted in the cloud
+      // too or they'd linger alongside the new ones on other devices.
+      const replaced = await db.accountSnapshots.where('date').equals(date).primaryKeys();
+      await db.accountSnapshots.bulkDelete(replaced);
+      replaced.forEach(id => queueDelete('accountSnapshots', id).catch(() => {}));
       const records = editedAccounts
         .filter(a => amountsByAccId[a.id] != null)
         .map(a => ({ accountId: a.id, date, balance: amountsByAccId[a.id] }));
@@ -4287,7 +4338,7 @@ async function openTransferEditor(existing) {
           </div>
           <div class="form-group">
             <label class="form-label">Note (optional)</label>
-            <input class="form-input" type="text" id="tf-note" value="${note}" placeholder="e.g. Monthly Flex Saver deposit" maxlength="200">
+            <input class="form-input" type="text" id="tf-note" value="${escHtml(note)}" placeholder="e.g. Monthly Flex Saver deposit" maxlength="200">
           </div>
           <div class="form-group" style="display:flex;align-items:center;justify-content:space-between;padding:10px 0">
             <label style="font-size:14px;font-weight:500">Recurring transfer</label>
@@ -4960,7 +5011,7 @@ async function openMortgageOverpaymentEditor(existing, onSaved, proj) {
         </div>
         <div class="form-group">
           <label class="form-label">Note (optional)</label>
-          <input class="form-input" type="text" id="mo-note" value="${note}" placeholder="e.g. March overpayment" maxlength="200">
+          <input class="form-input" type="text" id="mo-note" value="${escHtml(note)}" placeholder="e.g. March overpayment" maxlength="200">
         </div>
         ${existing ? `<button class="btn btn-danger btn-full" id="mo-del" style="margin-bottom:8px">Delete</button>` : ''}
         <button class="btn btn-primary btn-full" id="mo-save">Save</button>
@@ -5319,7 +5370,7 @@ async function openHelpToBuyPaymentEditor(existing, onSaved, proj) {
         </div>
         <div class="form-group">
           <label class="form-label">Note (optional)</label>
-          <input class="form-input" type="text" id="hb-note" value="${note}" placeholder="e.g. Second 10% tranche" maxlength="200">
+          <input class="form-input" type="text" id="hb-note" value="${escHtml(note)}" placeholder="e.g. Second 10% tranche" maxlength="200">
         </div>
         ${existing ? `<button class="btn btn-danger btn-full" id="hb-del" style="margin-bottom:8px">Delete</button>` : ''}
         <button class="btn btn-primary btn-full" id="hb-save">Save</button>
@@ -5591,7 +5642,7 @@ async function openInvestmentContributionEditor(existing, onSaved, summary) {
         </div>
         <div class="form-group">
           <label class="form-label">Note (optional)</label>
-          <input class="form-input" type="text" id="ic-note" value="${note}" placeholder="e.g. Monthly ISA top-up" maxlength="200">
+          <input class="form-input" type="text" id="ic-note" value="${escHtml(note)}" placeholder="e.g. Monthly ISA top-up" maxlength="200">
         </div>
         ${existing ? `<button class="btn btn-danger btn-full" id="ic-del" style="margin-bottom:8px">Delete</button>` : ''}
         <button class="btn btn-primary btn-full" id="ic-save">Save</button>
@@ -5819,7 +5870,7 @@ async function openCharityEditor(existing, onSaved) {
         </div>
         <div class="form-group">
           <label class="form-label">Note (optional)</label>
-          <input class="form-input" type="text" id="ch-note" value="${note}" placeholder="e.g. AmEx card monthly" maxlength="200">
+          <input class="form-input" type="text" id="ch-note" value="${escHtml(note)}" placeholder="e.g. AmEx card monthly" maxlength="200">
         </div>
         ${existing ? `<button class="btn btn-danger btn-full" id="ch-del" style="margin-bottom:8px">Delete</button>` : ''}
         <button class="btn btn-primary btn-full" id="ch-save">Save</button>
@@ -6857,7 +6908,7 @@ async function openApcEditor(existing, onSaved) {
         </div>
         <div class="form-group">
           <label class="form-label">Note (optional)</label>
-          <input class="form-input" type="text" id="ap-note" value="${note}" placeholder="e.g. rate rose partway through" maxlength="200">
+          <input class="form-input" type="text" id="ap-note" value="${escHtml(note)}" placeholder="e.g. rate rose partway through" maxlength="200">
         </div>
         ${existing ? `<button class="btn btn-danger btn-full" id="ap-del" style="margin-bottom:8px">Delete</button>` : ''}
         <button class="btn btn-primary btn-full" id="ap-save">Save</button>
@@ -6930,7 +6981,7 @@ async function openPensionEstimateEditor(idx, estimates, onSaved) {
       <div class="sheet-body" style="padding:16px">
         <div class="form-group">
           <label class="form-label">Label</label>
-          <input class="form-input" type="text" id="pe-label" value="${est.label ?? ''}" maxlength="40">
+          <input class="form-input" type="text" id="pe-label" value="${escHtml(est.label)}" maxlength="40">
         </div>
         <div class="form-group">
           <label class="form-label">Year</label>
@@ -7709,7 +7760,7 @@ function openBgAccountEditor(existing, onDone) {
       <div class="sheet-body" style="padding:16px">
         <div class="form-group">
           <label class="form-label">Account holder name</label>
-          <input class="form-input" id="bgae-name" type="text" placeholder="e.g. Dom" value="${existing?.name ?? ''}">
+          <input class="form-input" id="bgae-name" type="text" placeholder="e.g. Dom" value="${escHtml(existing?.name)}">
         </div>
         <div style="display:flex;gap:8px;padding-top:8px;padding-bottom:24px">
           ${existing ? `<button class="btn btn-danger" id="bgae-del">Archive</button>` : ''}
@@ -8021,7 +8072,7 @@ async function renderSettings() {
         </div>
       </div>
       ${syncSection}
-      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 21 Dec 2026 at 09:10 GMT (v119)</div>
+      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 23 Dec 2026 at 10:20 GMT (v120)</div>
     </div>
   `;
   viewContainer.querySelector('#savings-target-row').onclick = () => openSavingsSheet();
@@ -8627,31 +8678,17 @@ async function handleImportFile(file) {
   resultDiv.style.display = 'none';
   try {
     const data = JSON.parse(await file.text());
-    const stats = { transactions: 0, categories: 0, recurringExpenses: 0, recurringIncome: 0, savingsTargets: 0, distributions: 0, accountSnapshots: 0, friendHoldings: 0, friendTransactions: 0 };
-    const step = async (label, pct, fn) => { progLabel.textContent = label; progFill.style.width = pct + '%'; await fn(); await new Promise(r => setTimeout(r, 10)); };
-    await step('Importing categories...', 10, async () => { if (data.categories?.length) { await db.categories.bulkPut(data.categories); stats.categories = data.categories.length; } });
-    await step('Importing transactions...', 30, async () => {
-      if (data.transactions?.length) {
-        for (let i = 0; i < data.transactions.length; i += 500) {
-          await db.transactions.bulkPut(data.transactions.slice(i, i + 500));
-          progLabel.textContent = `Importing transactions... ${Math.min(i + 500, data.transactions.length)}/${data.transactions.length}`;
-        }
-        stats.transactions = data.transactions.length;
+    const stats = {};
+    const tables = backupTables().filter(t => data[t]?.length);
+    for (const [n, t] of tables.entries()) {
+      const rows = t === 'settings' ? data[t].filter(r => !DEVICE_SETTINGS.includes(r.key)) : data[t];
+      for (let i = 0; i < rows.length; i += 500) {
+        progLabel.textContent = `Importing ${t}... ${Math.min(i + 500, rows.length)}/${rows.length}`;
+        progFill.style.width = Math.round((n + i / rows.length) / tables.length * 100) + '%';
+        await db[t].bulkPut(rows.slice(i, i + 500));
       }
-    });
-    await step('Importing recurring expenses...', 50, async () => { if (data.recurringExpenses?.length) { await db.recurringExpenses.bulkPut(data.recurringExpenses); stats.recurringExpenses = data.recurringExpenses.length; } });
-    await step('Importing recurring income...', 60, async () => { if (data.recurringIncome?.length) { await db.recurringIncome.bulkPut(data.recurringIncome); stats.recurringIncome = data.recurringIncome.length; } });
-    await step('Importing savings targets...', 65, async () => { if (data.savingsTargets?.length) { await db.savingsTargets.bulkPut(data.savingsTargets); stats.savingsTargets = data.savingsTargets.length; } });
-    await step('Importing distributions...', 70, async () => { if (data.distributions?.length) { await db.distributions.bulkPut(data.distributions); stats.distributions = data.distributions.length; } });
-    await step('Importing account snapshots...', 80, async () => { if (data.accountSnapshots?.length) { await db.accountSnapshots.bulkPut(data.accountSnapshots); stats.accountSnapshots = data.accountSnapshots.length; } });
-    await step('Importing friend data...', 90, async () => {
-      if (data.friendHoldings?.length) { await db.friendHoldings.bulkPut(data.friendHoldings); stats.friendHoldings = data.friendHoldings.length; }
-      if (data.friendTransactions?.length) { await db.friendTransactions.bulkPut(data.friendTransactions); stats.friendTransactions = data.friendTransactions.length; }
-      if (data.friendLoans?.length) { await db.friendLoans.bulkPut(data.friendLoans); stats.friendLoans = data.friendLoans.length; }
-      if (data.trips?.length) { await db.trips.bulkPut(data.trips); stats.trips = data.trips.length; }
-      if (data.tripPeople?.length) { await db.tripPeople.bulkPut(data.tripPeople); stats.tripPeople = data.tripPeople.length; }
-      if (data.tripSpends?.length) { await db.tripSpends.bulkPut(data.tripSpends); stats.tripSpends = data.tripSpends.length; }
-    });
+      stats[t] = rows.length;
+    }
     progFill.style.width = '100%'; progLabel.textContent = 'Complete!';
     resultDiv.style.display = 'block';
     resultDiv.innerHTML = `
@@ -8668,15 +8705,16 @@ async function handleImportFile(file) {
   }
 }
 
+// Everything except the retry queue, so a new table is backed up automatically.
+const backupTables = () => db.tables.map(t => t.name).filter(n => n !== 'syncQueue');
+// Sync bookkeeping that only makes sense on the device it came from.
+const DEVICE_SETTINGS = ['lastSyncAt', 'firestoreUid', 'uploadCursor', 'lastUploadReport'];
+
 async function exportData() {
   showToast('Preparing export...');
-  const [transactions, categories, recurringExpenses, recurringIncome, savingsTargets, distributions, accounts, accountSnapshots, friendHoldings, friendTransactions, friendLoans, trips, tripPeople, tripSpends] = await Promise.all([
-    db.transactions.toArray(), db.categories.toArray(), db.recurringExpenses.toArray(), db.recurringIncome.toArray(),
-    db.savingsTargets.toArray(), db.distributions.toArray(), db.accounts.toArray(),
-    db.accountSnapshots.toArray(), db.friendHoldings.toArray(), db.friendTransactions.toArray(), db.friendLoans.toArray(),
-    db.trips.toArray(), db.tripPeople.toArray(), db.tripSpends.toArray(),
-  ]);
-  const data = { transactions, categories, recurringExpenses, recurringIncome, savingsTargets, distributions, accounts, accountSnapshots, friendHoldings, friendTransactions, friendLoans, trips, tripPeople, tripSpends, exportedAt: new Date().toISOString() };
+  const data = { exportedAt: new Date().toISOString() };
+  for (const t of backupTables()) data[t] = await db[t].toArray();
+  data.settings = data.settings.filter(r => !DEVICE_SETTINGS.includes(r.key));
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a'); a.href = url; a.download = `pocket-ledger-backup-${today()}.json`; a.click();
@@ -8708,7 +8746,7 @@ async function runDataMigrations() {
     for (let i = 0; i < badDists.length; i += 50) {
       await Promise.all(badDists.slice(i, i + 50).map(async d => {
         await db.distributions.update(d.id, { isIncome: false });
-        try { await queueWrite('distributions', d.id); } catch {}
+        queueWrite('distributions', d.id).catch(() => {});
       }));
     }
 
@@ -8720,7 +8758,7 @@ async function runDataMigrations() {
     const cat = await db.categories.get(14);
     if (cat && cat.name === 'Expenses reimbursement') {
       await db.categories.update(14, { name: 'Expenses' });
-      try { await queueWrite('categories', 14); } catch {}
+      queueWrite('categories', 14).catch(() => {});
     }
     await setSetting('dataVersion', 2);
   }
@@ -8836,20 +8874,26 @@ async function init() {
   // Restore any missing big-expense daily entries before the first render, so
   // the balance is correct even offline / before sync runs.
   await ensureDistributionChildren();
-  await handleRedirectResult();
   navBtns.forEach(btn => btn.addEventListener('click', () => navigate(btn.dataset.view)));
+  // Draw the app first: sign-in and sync need the network and mustn't hold it up.
+  navigate('balance');
+  handleRedirectResult();
   initSync(user => {
     state.currentUser = user;
+    if (!user) regenerateAllDistributionChildren().catch(e => console.warn('children check:', e));
     if (state.view === 'settings') renderSettings();
+    // The first draw happens before sign-in is confirmed, so fill in the review card now.
+    if (user && state.view === 'balance') populateBalanceReviewStack().catch(() => {});
     processBankImportsBackground();
-  }, async () => {
-    await regenerateAllDistributionChildren();
+  }, async pulled => {
+    const rebuilt = await regenerateAllDistributionChildren();
+    // Show anything another device added, unless something is being edited.
+    if ((pulled || rebuilt) && state.view === 'balance' && !document.querySelector('.sheet-overlay')) refreshAfterEntry();
     await processBankImportsBackground();
   });
   onSync(() => {
     if (state.view === 'settings') renderSettings();
   });
-  navigate('balance');
 }
 
 window.app = { navigate, goBack };

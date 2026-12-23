@@ -88,11 +88,11 @@ r.coldStartToBalance = Date.now() - t0;
 r.transactionsRightAfterStart = await timeView('transactions');
 // Wait for background work (post-sync regeneration etc.) to settle
 const settle = Date.now();
-await page.evaluate(async () => { const d = await new Dexie('PocketLedger').open(); let last = -1, same = 0;
-  while (same < 4) { await new Promise(r => setTimeout(r, 250)); const c = await d.table('transactions').count(); same = c === last ? same + 1 : 0; last = c; } });
+// The rebuild records its signatures once it has finished.
+await page.waitForFunction(n => Object.keys(JSON.parse(localStorage.getItem('pl.distChildSigs') || '{}')).length >= n, counts.dists, { timeout: 60000 });
 r.backgroundSettledMs = Date.now() - settle;
 r.views = {};
-for (const v of ['balance', 'transactions', 'analysis', 'breakdown', 'distributions', 'netWealth', 'mortgageFree', 'bankGilulu', 'settings', 'bankImport', 'yearlyTrends', 'recurring']) {
+for (const v of ['balance', 'transactions', 'analysis', 'breakdown', 'distributions', 'netWealth', 'mortgageFree', 'bankGilulu', 'settings', 'bankImport', 'yearlyTrends', 'recurring', 'taxReturns']) {
   r.views[v] = await timeView(v);
 }
 r.balanceAgain = await timeView('balance');
@@ -107,6 +107,16 @@ await page.evaluate(async () => { const d = await new Dexie('PocketLedger').open
   while (same < 4) { await new Promise(r => setTimeout(r, 250)); const c = await d.table('transactions').count(); same = c === last ? same + 1 : 0; last = c; } });
 r.secondOpenSettledMs = Date.now() - s2 - 1000;
 r.txCountAfter = await page.evaluate(async () => (await new Dexie('PocketLedger').open()).table('transactions').count());
+// Taps that open something: entry sheet with its note suggestions, month picker,
+// and "All" search on the transactions page.
+const timeUntil = (act, cond) => page.evaluate(async ([act, cond]) => { const t0 = performance.now(); eval(act);
+  while (!eval(cond) && performance.now() - t0 < 30000) await new Promise(r => setTimeout(r, 10));
+  const ms = Math.round(performance.now() - t0); document.querySelectorAll('.sheet-overlay').forEach(e => e.remove()); return ms; }, [act, cond]);
+await timeView('transactions'); await page.waitForTimeout(300);
+r.entrySuggestionsMs = await timeUntil(`document.querySelector('.txn-row[data-txn-id]').click()`, `document.querySelector('#note-suggestions')?.children.length`);
+r.monthPickerMs = await timeUntil(`document.querySelector('#month-picker-btn').click()`, `document.querySelector('.month-pick-row')`);
+r.searchAllMs = await timeUntil(`document.querySelector('#txn-search-all').checked = true; document.querySelector('#txn-search-all').dispatchEvent(new Event('change')); const i = document.querySelector('#txn-search'); i.value = 'coffee'; i.dispatchEvent(new Event('input'))`, `/Searching all/.test(document.querySelector('.transactions-screen')?.innerText)`);
+r.searchAllRows = await page.locator('.txn-row').count();
 // Review stack ready time on balance
 r.reviewStackMs = await page.evaluate(async () => { const t0 = performance.now(); window.app.navigate('balance');
   await new Promise(res => { const tick = () => { const h = document.querySelector('#bal-review-host'); if (h && h.children.length) res(); else setTimeout(tick, 20); }; tick(); });

@@ -156,10 +156,18 @@ export async function queueDelete(tableName, id) {
 export async function pullFromFirestore(fullPull = false) {
   if (!auth.currentUser) return 0;
 
+  // The next pull starts from when this one began, so anything another device
+  // saves while it's running is picked up next time rather than skipped.
+  const startedAt = Date.now();
   const lastSyncAt = await getSetting('lastSyncAt');
   const sinceTs = (!fullPull && lastSyncAt) ? Timestamp.fromMillis(lastSyncAt) : null;
   let pulled = 0;
   const errors = [];
+
+  // Records with a local change still waiting to be sent keep that change; it's
+  // pushed straight after the pull. (A full restore replaces everything.)
+  const unsent = new Set(fullPull ? [] : (await db.syncQueue.where('status').equals('pending').toArray())
+    .map(i => `${i.tableName}/${i.recordId}`));
 
   for (const tableName of TABLES) {
     try {
@@ -172,6 +180,7 @@ export async function pullFromFirestore(fullPull = false) {
       const toUpsert = [];
       const toDelete = [];
       for (const d of snap.docs) {
+        if (unsent.has(`${tableName}/${d.id}`)) continue;
         const data = { ...d.data() };
         const deleted = data._deleted;
         delete data._updatedAt;
@@ -197,7 +206,7 @@ export async function pullFromFirestore(fullPull = false) {
       delete data._updatedAt;
       delete data._deleted;
       // Never overwrite local sync-control settings from cloud
-      if (!['lastSyncAt', 'firestoreUid'].includes(data.key)) {
+      if (!['lastSyncAt', 'firestoreUid'].includes(data.key) && !unsent.has(`settings/${data.key}`)) {
         await db.settings.put(data);
       }
     }
@@ -208,7 +217,7 @@ export async function pullFromFirestore(fullPull = false) {
   // Only advance the watermark if every table came back cleanly. Advancing it
   // after a partial failure would permanently skip the records that failed.
   if (errors.length === 0) {
-    await setSetting('lastSyncAt', Date.now());
+    await setSetting('lastSyncAt', startedAt);
   } else {
     console.warn('Pull incomplete, watermark not advanced:', errors);
   }
@@ -386,8 +395,8 @@ export function initSync(onAuthStateChange, afterPull) {
         // First sign-in on this device
         if (await isFirestoreInitialized()) {
           // Another device already seeded Firestore – pull everything down
-          await pullFromFirestore(true);
-          await afterPull?.().catch(e => console.warn('afterPull:', e));
+          const pulled = await pullFromFirestore(true);
+          await afterPull?.(pulled).catch(e => console.warn('afterPull:', e));
         } else {
           // This is the first device – push everything up
           await uploadAllToFirestore();
@@ -395,9 +404,10 @@ export function initSync(onAuthStateChange, afterPull) {
         await setSetting('firestoreUid', user.uid);
       } else {
         // Returning device – pull remote changes, then push any locally queued writes
-        await pullFromFirestore();
-        await flushSyncQueue();
-        await afterPull?.().catch(e => console.warn('afterPull:', e));
+        const pulled = await pullFromFirestore();
+        // Not awaited: pushes only finish once the server answers.
+        flushSyncQueue().catch(() => {});
+        await afterPull?.(pulled).catch(e => console.warn('afterPull:', e));
       }
     } catch (e) {
       syncState = { active: false, error: e.message };

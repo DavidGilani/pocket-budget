@@ -68,7 +68,11 @@
       // We don't guard with a reloaded flag here — location.reload() navigates
       // away immediately, so this handler can only fire once per page load anyway.
       if (!hadController) { hadController = true; return; }
-      window.location.reload();
+      // Don't throw away something half-typed: wait until any open sheet closes.
+      (function reloadWhenIdle() {
+        if (document.querySelector('.sheet-overlay')) { setTimeout(reloadWhenIdle, 1000); return; }
+        window.location.reload();
+      })();
     });
     navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then(function (reg) {
       // Re-check for a new version aggressively. Installed mobile PWAs resume
