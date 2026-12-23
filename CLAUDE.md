@@ -136,6 +136,13 @@ once wiped real transactions on another device. Rules:
   devices. `pullFromFirestore` is incremental via a `lastSyncAt` watermark that
   only advances if every table pulls cleanly; `downloadAllFromCloud` is a full
   restore.
+- `autoSync()` (app.js) runs `syncChanges()` whenever the app is returned to, at
+  most once a minute, and waits while anything is being edited (`isEditing()`).
+  The pull looks back 5 minutes before the watermark (clock differences) and only
+  counts records that really changed. A Firestore answer with
+  `metadata.fromCache` means offline: never advance the watermark on it.
+- Rarely needed tools (diagnostics, full re-download / re-upload, restore) live in
+  Settings → Backup & repair (`renderBackupRepair`).
 - Firestore has a free-tier daily write quota. Uploads resume from a saved cursor
   and upload smallest/most-precious tables first (`transactions` last). Don't
   restructure this without keeping the resume behaviour.

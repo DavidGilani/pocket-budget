@@ -23,7 +23,7 @@ echo "== bg-series-unit";   node "$T/bg-series-unit.mjs" "$ROOT/js/app.js"
 python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$ROOT" >/dev/null 2>&1 & SRV=$!
 trap 'kill $SRV 2>/dev/null' EXIT; sleep 1
 BASE="http://127.0.0.1:$PORT"
-TESTS=(nw-test ignore-test moved-test taxexp-test entry-test deals-test); [ "${1:-}" = bench ] && TESTS+=(bench)
+TESTS=(nw-test ignore-test moved-test taxexp-test entry-test deals-test autosync-test); [ "${1:-}" = bench ] && TESTS+=(bench)
 for t in "${TESTS[@]}"; do
   echo "== $t"; node "$T/$t.mjs" "$BASE" "$T/stubs" "$T/.deps" "${2:-run}"
 done

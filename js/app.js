@@ -4,7 +4,7 @@ import { db, initDB, getSetting, setSetting } from './db.js';
 import { fmt, fmtDate, fmtDateShort, dayName, today, isoDate, addDays, diffDays, cycleForDate, monthlyEquivalent, dailyEquivalent, delegate } from './utils.js';
 import { calcRollingBalance, calcRollingBalances, getVariableTransactions, calcProjectedBalances, getCurrentCycle, getCycleForDate, calcDailyAllowance, getCycleBreakdown, generateDistributionChildren, getSavingsTarget } from './engine.js';
 import { signInWithGoogle, handleRedirectResult, signOutUser, auth } from './firebase.js';
-import { initSync, queueWrite, queueDelete, syncState, onSync, pullFromFirestore, uploadAllToFirestore, flushSyncQueue, getPendingSyncCount, downloadAllFromCloud, getCloudCounts, pingFirestore, getLastUploadReport } from './sync.js';
+import { initSync, queueWrite, queueDelete, syncState, onSync, syncChanges, isSyncing, uploadAllToFirestore, flushSyncQueue, getPendingSyncCount, downloadAllFromCloud, getCloudCounts, pingFirestore, getLastUploadReport } from './sync.js';
 import { fetchReviewable, proposeForItem, confirmImport, ignoreImport, loadLearnedRules, upsertLearnedRule, processAutoAccepts, isAutoAcceptOn, setImportCutoff, findPossibleDuplicate, requestBankPullNow, waitForBankPull, addIgnoreRule, fingerprintFor, markImported, spendDateFor, recentAutoSkips, loadIgnoreRules, removeIgnoreRule, IGNORE_AMOUNT_TOLERANCE_PCT } from './bankimport.js';
 
 const state = {
@@ -58,7 +58,7 @@ const navStack = [];
 // Where a page's back button lands when the stack is empty (e.g. the app was
 // opened directly onto it, or state was reset).
 const BACK_FALLBACK = {
-  breakdown: 'balance', yearlyTrends: 'analysis',
+  breakdown: 'balance', yearlyTrends: 'analysis', import: 'backupRepair',
 };
 const backFallbackFor = view => BACK_FALLBACK[view] ?? 'settings';
 
@@ -120,6 +120,7 @@ async function renderView(view) {
       case 'tripDetail':   await renderTripDetail(); break;
       case 'yearlyTrends': await renderYearlyTrends(); break;
       case 'settings':     await renderSettings(); break;
+      case 'backupRepair': await renderBackupRepair(); break;
       case 'import':       renderImport(); break;
       case 'bankImport':   await renderBankImport(); break;
       default:             await renderBalance();
@@ -8161,11 +8162,6 @@ async function renderSettings() {
   const ss = syncState;
   const lastSync = await getSetting('lastSyncAt');
   const pendingCount = await getPendingSyncCount();
-  let resumeNote = '';
-  try {
-    const cur = JSON.parse(await getSetting('uploadCursor') || 'null');
-    if (cur) resumeNote = `<br><span style="color:#ea4335;font-weight:600">Incomplete – will resume at ${cur.table}</span>`;
-  } catch {}
   const syncAgo = lastSync ? (() => {
     const diff = Math.round((Date.now() - lastSync) / 60000);
     if (diff < 1) return 'just now';
@@ -8192,20 +8188,6 @@ async function renderSettings() {
             <span class="settings-row-icon">🔄</span>
             <span class="settings-row-label">Sync now</span>
             ${pendingCount > 0 ? `<span style="margin-left:auto;background:#ea4335;color:#fff;font-size:11px;font-weight:700;padding:2px 7px;border-radius:10px">${pendingCount} pending</span>` : ''}
-          </div>
-          <div class="settings-row" id="force-upload-btn">
-            <span class="settings-row-icon">⬆️</span>
-            <div style="flex:1">
-              <div class="settings-row-label">Force re-upload from this device</div>
-              <div style="font-size:11px;color:var(--text-2);margin-top:1px">Overwrites cloud with this device's data. Only use on the device with the correct data.${resumeNote}</div>
-            </div>
-          </div>
-          <div class="settings-row" id="force-download-btn">
-            <span class="settings-row-icon">⬇️</span>
-            <div style="flex:1">
-              <div class="settings-row-label">Re-download everything from cloud</div>
-              <div style="font-size:11px;color:var(--text-2);margin-top:1px">Full restore. Use on a device that is missing data – "Sync now" only fetches changes since the last sync.</div>
-            </div>
           </div>
           <div class="settings-row" id="sign-out-btn" style="color:var(--red)"><span class="settings-row-icon">👋</span><span class="settings-row-label" style="color:var(--red)">Sign out</span></div>
         ` : `
@@ -8263,14 +8245,12 @@ async function renderSettings() {
       <div class="settings-section">
         <div class="settings-section-title">Data</div>
         <div class="settings-card">
-          <div class="settings-row" id="nav-import"><span class="settings-row-icon">📥</span><span class="settings-row-label">Import data</span><span class="settings-row-chevron">›</span></div>
           <div class="settings-row" id="export-btn"><span class="settings-row-icon">📤</span><span class="settings-row-label">Export data (JSON)</span><span class="settings-row-chevron">›</span></div>
-          <div class="settings-row" id="diag-btn"><span class="settings-row-icon">🔍</span><span class="settings-row-label">Diagnostics</span><span class="settings-row-chevron">›</span></div>
-          <div class="settings-row" id="clear-btn" style="color:var(--red)"><span class="settings-row-icon">🗑️</span><span class="settings-row-label" style="color:var(--red)">Clear all data</span></div>
+          <div class="settings-row" id="nav-backup"><span class="settings-row-icon">🛟</span><span class="settings-row-label">Backup & repair</span><span class="settings-row-chevron">›</span></div>
         </div>
       </div>
       ${syncSection}
-      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 23 Dec 2026 at 11:06 GMT (v121)</div>
+      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 23 Dec 2026 at 11:51 GMT (v122)</div>
     </div>
   `;
   viewContainer.querySelector('#savings-target-row').onclick = () => openSavingsSheet();
@@ -8300,29 +8280,84 @@ async function renderSettings() {
   viewContainer.querySelector('#nav-bank-gilulu').onclick = () => navigate('bankGilulu');
   viewContainer.querySelector('#nav-deals').onclick = () => navigate('deals');
   viewContainer.querySelector('#nav-tax-returns').onclick = () => navigate('taxReturns');
-  viewContainer.querySelector('#nav-import').onclick = () => navigate('import');
+  viewContainer.querySelector('#nav-backup').onclick = () => navigate('backupRepair');
   viewContainer.querySelector('#export-btn').onclick = exportData;
-  viewContainer.querySelector('#clear-btn').onclick = async () => {
-    if (!confirm('This will delete ALL local data permanently. Are you sure?')) return;
-    if (!confirm('Really? This cannot be undone.')) return;
-    await Promise.all([db.transactions.clear(), db.distributions.clear(), db.accountSnapshots.clear(), db.friendTransactions.clear()]);
-    // Reset the incremental watermark so the next sync performs a FULL pull.
-    // Without this, "Sync now" only asks for documents newer than the last sync
-    // and can never restore what was just cleared.
-    await setSetting('lastSyncAt', 0);
-    showToast('Data cleared – use "Re-download everything from cloud" to restore'); navigate('balance');
-  };
   const signinBtn = viewContainer.querySelector('#google-signin-btn');
   if (signinBtn) signinBtn.onclick = async () => { try { await signInWithGoogle(); } catch (e) { showToast('Sign-in failed: ' + e.message); } };
   const syncNowBtn = viewContainer.querySelector('#sync-now-btn');
   if (syncNowBtn) syncNowBtn.onclick = async () => {
     showToast('Syncing…');
-    const pushed = await flushSyncQueue();
-    await pullFromFirestore();
+    // Sending waits for the server, so don't let a poor connection hold it up.
+    const pushed = await Promise.race([flushSyncQueue(), new Promise(r => setTimeout(r, 8000, 0))]);
+    const { ok } = await syncChanges();
     await regenerateAllDistributionChildren();
-    showToast(pushed > 0 ? `Synced – pushed ${pushed} pending change${pushed === 1 ? '' : 's'}` : 'Sync complete');
+    showToast(!ok ? 'Couldn\'t reach the cloud – please try again'
+      : pushed > 0 ? `Synced – pushed ${pushed} pending change${pushed === 1 ? '' : 's'}` : 'Sync complete');
+    if (state.view !== 'settings') return;
     renderSettings();
   };
+  const signOutBtn = viewContainer.querySelector('#sign-out-btn');
+  if (signOutBtn) signOutBtn.onclick = async () => { await signOutUser(); renderSettings(); };
+}
+
+// Recovery tools, kept off the main Settings list because they're rarely needed.
+async function renderBackupRepair() {
+  let resumeNote = '';
+  try {
+    const cur = JSON.parse(await getSetting('uploadCursor') || 'null');
+    if (cur) resumeNote = `<br><span style="color:#ea4335;font-weight:600">Incomplete – will resume at ${cur.table}</span>`;
+  } catch {}
+  if (state.view !== 'backupRepair') return;   // a long upload finished after moving on
+  viewContainer.innerHTML = `
+    <div class="settings-screen">
+      <div class="screen-header">
+        <button class="icon-btn" onclick="window.app.goBack()"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="15 18 9 12 15 6"/></svg></button>
+        <span class="screen-title">Backup & repair</span>
+        <div style="width:34px"></div>
+      </div>
+      <div class="settings-section">
+        <div class="settings-section-title">If something looks wrong</div>
+        <div class="settings-card">
+          <div class="settings-row" id="diag-btn" style="cursor:pointer">
+            <span class="settings-row-icon">🔍</span>
+            <div style="flex:1">
+              <div class="settings-row-label">Diagnostics</div>
+              <div style="font-size:11px;color:var(--text-2);margin-top:1px;line-height:1.4">Compares this device with the cloud and tests the connection. Start here.</div>
+            </div>
+          </div>
+          ${state.currentUser ? `
+          <div class="settings-row" id="force-download-btn" style="cursor:pointer">
+            <span class="settings-row-icon">⬇️</span>
+            <div style="flex:1">
+              <div class="settings-row-label">Re-download everything from cloud</div>
+              <div style="font-size:11px;color:var(--text-2);margin-top:1px;line-height:1.4">Use on a device that is missing data. “Sync now” only fetches recent changes.</div>
+            </div>
+          </div>
+          <div class="settings-row" id="force-upload-btn" style="cursor:pointer">
+            <span class="settings-row-icon">⬆️</span>
+            <div style="flex:1">
+              <div class="settings-row-label">Force re-upload from this device</div>
+              <div style="font-size:11px;color:var(--text-2);margin-top:1px;line-height:1.4">Overwrites the cloud with this device's data. Only use on the device with the correct data.${resumeNote}</div>
+            </div>
+          </div>
+          ` : ''}
+        </div>
+      </div>
+      <div class="settings-section">
+        <div class="settings-section-title">Backup</div>
+        <div class="settings-card">
+          <div class="settings-row" id="nav-import" style="cursor:pointer">
+            <span class="settings-row-icon">📥</span>
+            <div style="flex:1">
+              <div class="settings-row-label">Restore from backup</div>
+              <div style="font-size:11px;color:var(--text-2);margin-top:1px;line-height:1.4">Loads a file made with “Export data” in Settings.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>`;
+
+  viewContainer.querySelector('#nav-import').onclick = () => navigate('import');
   const forceUploadBtn = viewContainer.querySelector('#force-upload-btn');
   if (forceUploadBtn) forceUploadBtn.onclick = async () => {
     if (!confirm('This will overwrite cloud data with everything on this device. Use this on the device that has the most complete data. Continue?')) return;
@@ -8339,7 +8374,7 @@ async function renderSettings() {
       console.error('Force upload error:', e);
       showUploadReport(await getLastUploadReport(), e.message);
     }
-    renderSettings();
+    renderBackupRepair();
   };
   const forceDownloadBtn = viewContainer.querySelector('#force-download-btn');
   if (forceDownloadBtn) forceDownloadBtn.onclick = async () => {
@@ -8356,16 +8391,16 @@ async function renderSettings() {
       showToast('Download failed: ' + e.message);
       console.error('Force download error:', e);
     }
-    renderSettings();
+    renderBackupRepair();
   };
   const diagBtn = viewContainer.querySelector('#diag-btn');
   if (diagBtn) diagBtn.onclick = async () => {
     const uid = auth.currentUser?.uid ?? 'Not signed in';
-    const tableNames = ['transactions', 'categories', 'recurringIncome', 'recurringExpenses',
-      'savingsTargets', 'distributions', 'accounts', 'accountSnapshots',
-      'friendHoldings', 'friendTransactions', 'settings'];
+    const tableNames = backupTables();
     const counts = {};
     for (const t of tableNames) counts[t] = await db[t].count();
+    // Daily slices of spread items are never uploaded, so leave them out.
+    counts.transactions -= await db.transactions.where('distributionId').above(0).count();
     const pending = await getPendingSyncCount();
     const overlay = document.createElement('div');
     overlay.className = 'sheet-overlay';
@@ -8386,6 +8421,7 @@ async function renderSettings() {
             <div><strong>Auth UID:</strong> ${uid}</div>
             <div style="margin-top:8px"><strong>local → cloud</strong></div>
             <div id="diag-rows">${rowsHtml(null)}</div>
+            <div style="margin-top:4px;color:var(--text-2);word-break:normal">The cloud also counts deleted records, so it can be higher. A lower number means something hasn't uploaded.</div>
             <div style="margin-top:8px"><strong>Sync queue pending:</strong> ${pending}</div>
             <div id="diag-ping" style="margin-top:8px"></div>
           </div>
@@ -8420,8 +8456,6 @@ async function renderSettings() {
       }
     };
   };
-  const signOutBtn = viewContainer.querySelector('#sign-out-btn');
-  if (signOutBtn) signOutBtn.onclick = async () => { await signOutUser(); renderSettings(); };
 }
 
 // Background pass: silently auto-accept fully-known card transactions when the
@@ -8831,14 +8865,14 @@ function renderImport() {
     <div class="import-screen">
       <div class="screen-header" style="padding-top:52px">
         <button class="icon-btn" onclick="window.app.goBack()"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="15 18 9 12 15 6"/></svg></button>
-        <span class="screen-title">Import data</span>
+        <span class="screen-title">Restore from backup</span>
         <div style="width:34px"></div>
       </div>
       <div style="padding:16px">
-        <p style="color:var(--text-2);font-size:14px;line-height:1.6;margin-bottom:16px">Import a <strong>migration-data.json</strong> file generated by the migration script. This will add data without overwriting existing records.</p>
+        <p style="color:var(--text-2);font-size:14px;line-height:1.6;margin-bottom:16px">Choose a <strong>pocket-ledger-backup</strong> file made with “Export data”. Its records are added to this device, replacing any that are already here. Nothing else is deleted. The restored data stays on this device until you use “Force re-upload” on the Backup & repair page.</p>
         <div class="import-dropzone" id="dropzone">
           <div class="import-dropzone-icon">📂</div>
-          <div class="import-dropzone-label">Select migration-data.json</div>
+          <div class="import-dropzone-label">Select a backup file</div>
           <div class="import-dropzone-hint">Or drag and drop here</div>
           <input type="file" id="import-file" accept=".json" style="display:none">
         </div>
@@ -8847,14 +8881,6 @@ function renderImport() {
           <div id="prog-label" style="font-size:13px;color:var(--text-2);margin-top:4px">Starting...</div>
         </div>
         <div id="import-result" style="display:none;margin-top:16px"></div>
-      </div>
-      <div style="padding:0 16px">
-        <div style="background:var(--card);border-radius:var(--radius);padding:14px;font-size:13px;color:var(--text-2);line-height:1.7">
-          <strong>To generate migration-data.json:</strong><br>
-          1. Download the repo and locate <code>migrate/extract.py</code><br>
-          2. Run: <code>python3 extract.py</code><br>
-          3. This produces <code>migration-data.json</code> - import it here
-        </div>
       </div>
     </div>
   `;
@@ -9084,16 +9110,60 @@ async function init() {
     // The first draw happens before sign-in is confirmed, so fill in the review card now.
     if (user && state.view === 'balance') populateBalanceReviewStack().catch(() => {});
     processBankImportsBackground();
-  }, async pulled => {
-    const rebuilt = await regenerateAllDistributionChildren();
-    // Show anything another device added, unless something is being edited.
-    if ((pulled || rebuilt) && state.view === 'balance' && !document.querySelector('.sheet-overlay')) refreshAfterEntry();
-    await processBankImportsBackground();
-  });
+  }, showSyncedChanges);
   onSync(() => {
     if (state.view === 'settings') renderSettings();
   });
 }
+
+// Bring the screen up to date after changes arrive from another device.
+async function showSyncedChanges(pulled) {
+  const rebuilt = await regenerateAllDistributionChildren();
+  if (pulled || rebuilt) {
+    const seq = renderSeq;
+    // If the screen changes in the meantime, that draw already has the new data.
+    whenIdle(() => { if (seq === renderSeq) refreshAfterEntry(); });
+  }
+  await processBankImportsBackground();
+}
+
+// Something is being entered: an open sheet, or a box that's in use or altered.
+function isEditing() {
+  if (document.querySelector('.sheet-overlay, .modal-overlay')) return true;
+  if (state.view === 'import') return true;
+  return [...viewContainer.querySelectorAll('input, textarea')].some(el =>
+    el === document.activeElement || (!['checkbox', 'radio', 'file'].includes(el.type) && el.value !== el.defaultValue));
+}
+
+function whenIdle(fn) {
+  if (isEditing()) setTimeout(whenIdle, 1000, fn);
+  else fn();
+}
+
+// Sync by itself whenever the app is returned to. A phone keeps the app frozen
+// in the background, so without this it only fetched changes on a fresh start.
+const AUTO_SYNC_GAP = 60 * 1000;
+let lastAutoSync = Date.now(), autoSyncWaiting = false;   // start-up does its own sync
+function autoSync() {
+  if (autoSyncWaiting || document.hidden || !auth.currentUser || Date.now() - lastAutoSync < AUTO_SYNC_GAP) return;
+  autoSyncWaiting = true;
+  whenIdle(async () => {
+    autoSyncWaiting = false;
+    if (document.hidden || !navigator.onLine || isSyncing()) return;
+    lastAutoSync = Date.now();
+    try {
+      const { pulled, ok } = await syncChanges();
+      // No connection yet (common just after unlocking a phone): try again shortly.
+      if (!ok) { lastAutoSync = 0; setTimeout(autoSync, 20 * 1000); return; }
+      await showSyncedChanges(pulled);
+      // New bank transactions arrive separately from the synced tables.
+      if (state.view === 'balance' && !isEditing()) await populateBalanceReviewStack();
+      if (state.view === 'settings' && !isEditing()) renderSettings();
+    } catch (e) { console.warn('auto sync:', e); }
+  });
+}
+document.addEventListener('visibilitychange', autoSync);
+for (const ev of ['focus', 'pageshow', 'online']) window.addEventListener(ev, autoSync);
 
 window.app = { navigate, goBack };
 init().catch(console.error);
@@ -9111,7 +9181,7 @@ init().catch(console.error);
   const BACKABLE = new Set([
     'breakdown', 'recurring', 'extraIncomes', 'distributions', 'netWealth',
     'mortgageFree', 'helpToBuy', 'investments', 'charity', 'pension',
-    'bankGilulu', 'householdBills', 'accounts', 'yearlyTrends', 'import',
+    'bankGilulu', 'householdBills', 'accounts', 'yearlyTrends', 'import', 'backupRepair',
     'taxReturns', 'taxExpenses', 'deals', 'moneyFriendOwe', 'groupTrips', 'tripDetail', 'bankImport',
   ]);
   let startX = 0, startY = 0, tracking = false;

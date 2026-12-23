@@ -152,7 +152,23 @@ export async function queueDelete(tableName, id) {
   notify();
 }
 
+// Same content, whatever order the fields are in.
+const sameRecord = (a, b) => {
+  const flat = v => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x)
+    ? Object.fromEntries(Object.entries(x).sort(([p], [q]) => (p < q ? -1 : 1))) : x));
+  return !!a && flat(a) === flat(b);
+};
+
+// Look back a little further than the last sync: Firestore stamps records with
+// the server's clock, so a phone whose clock runs fast would otherwise skip them.
+const PULL_OVERLAP_MS = 5 * 60 * 1000;
+
+// Without a connection Firestore quietly answers from its own cache. Treating
+// that as a real sync would move the watermark past changes never seen.
+const requireServer = snap => { if (snap.metadata?.fromCache) throw new Error('offline'); };
+
 // ── Pull changes from Firestore into local Dexie ──────────────────────────────
+// Returns how many records actually changed on this device.
 export async function pullFromFirestore(fullPull = false) {
   if (!auth.currentUser) return 0;
 
@@ -160,7 +176,7 @@ export async function pullFromFirestore(fullPull = false) {
   // saves while it's running is picked up next time rather than skipped.
   const startedAt = Date.now();
   const lastSyncAt = await getSetting('lastSyncAt');
-  const sinceTs = (!fullPull && lastSyncAt) ? Timestamp.fromMillis(lastSyncAt) : null;
+  const sinceTs = (!fullPull && lastSyncAt) ? Timestamp.fromMillis(lastSyncAt - PULL_OVERLAP_MS) : null;
   let pulled = 0;
   const errors = [];
 
@@ -175,10 +191,11 @@ export async function pullFromFirestore(fullPull = false) {
         ? query(colRef(tableName), where('_updatedAt', '>', sinceTs))
         : colRef(tableName);
       const snap = await getDocs(q);
+      requireServer(snap);
       if (snap.empty) continue;
 
-      const toUpsert = [];
-      const toDelete = [];
+      let toUpsert = [];
+      let toDelete = [];
       for (const d of snap.docs) {
         if (unsent.has(`${tableName}/${d.id}`)) continue;
         const data = { ...d.data() };
@@ -188,9 +205,16 @@ export async function pullFromFirestore(fullPull = false) {
         if (deleted) toDelete.push(Number(d.id));
         else toUpsert.push(data);
       }
+      if (!fullPull) {
+        // The look-back returns some records this device already has.
+        const mine = await db[tableName].bulkGet(toUpsert.map(x => x.id));
+        toUpsert = toUpsert.filter((x, i) => !sameRecord(mine[i], x));
+        const doomed = await db[tableName].bulkGet(toDelete);
+        toDelete = toDelete.filter((_, i) => doomed[i]);
+      }
       if (toUpsert.length) await db[tableName].bulkPut(toUpsert);
       if (toDelete.length) await db[tableName].bulkDelete(toDelete);
-      pulled += snap.size;
+      pulled += fullPull ? snap.size : toUpsert.length + toDelete.length;
     } catch (e) {
       errors.push(`${tableName}: ${errCode(e)}`);
       console.warn('Pull failed for', tableName, e.message);
@@ -201,13 +225,16 @@ export async function pullFromFirestore(fullPull = false) {
   try {
     const sq = sinceTs ? query(colRef('settings'), where('_updatedAt', '>', sinceTs)) : colRef('settings');
     const sSnap = await getDocs(sq);
+    requireServer(sSnap);
     for (const d of sSnap.docs) {
       const data = { ...d.data() };
       delete data._updatedAt;
       delete data._deleted;
       // Never overwrite local sync-control settings from cloud
       if (!['lastSyncAt', 'firestoreUid'].includes(data.key) && !unsent.has(`settings/${data.key}`)) {
+        if (sameRecord(await db.settings.get(data.key), data)) continue;
         await db.settings.put(data);
+        pulled++;
       }
     }
   } catch (e) {
@@ -379,6 +406,25 @@ async function isFirestoreInitialized() {
   }
 }
 
+// ── Sync while the app is open ────────────────────────────────────────────────
+// Fetch what changed on other devices, then send anything still queued here.
+// Only one runs at a time; a second caller shares the one in progress. `ok` is
+// false when the cloud couldn't be reached, in which case nothing is skipped:
+// the next sync asks for the same period again.
+let syncing = null;
+export const isSyncing = () => !!syncing || syncState.active;
+export function syncChanges() {
+  return syncing ??= (async () => {
+    try {
+      const pulled = await pullFromFirestore();
+      flushSyncQueue().catch(() => {});   // only finishes once the server answers
+      return { pulled, ok: !!auth.currentUser && lastPullErrors.length === 0 };
+    } finally {
+      syncing = null;
+    }
+  })();
+}
+
 // ── Bootstrap sync on sign-in ─────────────────────────────────────────────────
 export function initSync(onAuthStateChange, afterPull) {
   return onAuthChange(async user => {
@@ -404,9 +450,7 @@ export function initSync(onAuthStateChange, afterPull) {
         await setSetting('firestoreUid', user.uid);
       } else {
         // Returning device – pull remote changes, then push any locally queued writes
-        const pulled = await pullFromFirestore();
-        // Not awaited: pushes only finish once the server answers.
-        flushSyncQueue().catch(() => {});
+        const { pulled } = await syncChanges();
         await afterPull?.(pulled).catch(e => console.warn('afterPull:', e));
       }
     } catch (e) {

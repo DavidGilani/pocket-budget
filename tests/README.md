@@ -30,6 +30,7 @@ empty** (it collects uncaught page errors) and the values should match below.
 | `taxexp-test.mjs` | Business expenses: JSON import, monthly pro-rating, business-use %, missing £ amount, duplicate-safe re-import | 3 rows, total £220.00, still 3 after re-import (updated, not duplicated), Tax returns row shows "(3, 1 to check) £220.00" |
 | `entry-test.mjs` | ✓ closes an editor first time (stacked listeners, cloud never answering, repeat taps), list refresh after an edit, day "+" date, daily entries self-heal, late search, backup covers every table | Every value checks itself; `errors` must be empty |
 | `deals-test.mjs` | Deals planner: import (and re-import), look/end months, account rates merged and superseded ones skipped, yearly renewals roll on, Balance reminder and hiding it | Every value checks itself; `errors` must be empty |
+| `autosync-test.mjs` | Returning to the app fetches changes and redraws; once a minute at most; waits for an open sheet; no connection doesn't skip changes; fast device clock; Settings options and Backup & repair page | Every value checks itself; `errors` must be empty |
 | `bench.mjs` | Seeds ~20k transactions, 300 big expenses, BoG, import queue; times cold start + every view at 4× CPU throttle | See baseline below; `txCountAfter` must equal the seeded count (no loss/duplication) |
 
 ### Performance baseline (v113, 4× CPU throttle, ~20k transactions)

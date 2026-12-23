@@ -11,9 +11,12 @@ export async function getDocs(q) {
     if (!k.startsWith(prefix)) continue;
     const rest = k.slice(prefix.length); if (rest.includes('/')) continue;
     if ((q.conds || []).some(c => c.op === '==' && v[c.f] !== c.v)) continue;
+    if ((q.conds || []).some(c => c.op === '>' && typeof v[c.f] === 'number' && !(v[c.f] > c.v))) continue;
     docs.push({ id: rest, data: () => ({ ...v }) });
   }
-  return { docs, empty: docs.length === 0, size: docs.length };
+  // window.__fsOffline simulates no connection: Firestore answers from its cache.
+  if (window.__fsOffline) return { docs: [], empty: true, size: 0, metadata: { fromCache: true } };
+  return { docs, empty: docs.length === 0, size: docs.length, metadata: { fromCache: false } };
 }
 export async function getDoc(r) { const v = store.get(r.path); return { exists: () => !!v, data: () => v }; }
 // window.__fsHang simulates a slow/offline connection: writes never acknowledge.
