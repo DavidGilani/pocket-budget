@@ -93,6 +93,12 @@ db.version(11).stores({
   taxExpenses: '++id, taxYear, date',
 });
 
+// v12: offers and contracts with an end date (card cashback, insurance, …) for
+// the "Deals & rate changes" planner.
+db.version(12).stores({
+  deals: '++id, endDate',
+});
+
 const SEED_CATEGORIES = [
   { id:1,  name:'Transportation',          icon:'🚗', colour:'#607D8B', isIncome:false, sortOrder:1,  isArchived:false, legacyId:24 },
   { id:2,  name:'Food / house shop',       icon:'🛒', colour:'#8D6E63', isIncome:false, sortOrder:2,  isArchived:false, legacyId:1  },

@@ -105,6 +105,7 @@ async function renderView(view) {
       case 'extraIncomes': await renderExtraIncomes(); break;
       case 'taxReturns':   await renderTaxReturns(); break;
       case 'taxExpenses':  await renderTaxExpenses(); break;
+      case 'deals':        await renderDeals(); break;
       case 'accounts':     await renderAccounts(); break;
       case 'netWealth':    await renderNetWealth(); break;
       case 'mortgageFree': await renderMortgageFree(); break;
@@ -362,11 +363,13 @@ async function renderBalance() {
     }
   }
 
+  const dealsBanner = await dealsBannerHTML();
   if (state.view !== 'balance') return;   // background refresh finished after moving on
   viewContainer.innerHTML = `
     <div class="balance-screen ${todayBal < 0 ? 'negative' : ''}" style="position:relative">
       ${pendingCount > 0 ? `<div class="sync-banner">${pendingCount} change${pendingCount > 1 ? 's' : ''} pending sync</div>` : ''}
       ${wealthBanner}
+      ${dealsBanner}
       <div class="balance-header">
         <button class="balance-menu-btn" id="balance-menu-btn">
           <svg width="22" height="16" viewBox="0 0 22 16" fill="none">
@@ -450,6 +453,12 @@ async function renderBalance() {
   if (refreshFab && bankPullRunning) refreshFab.classList.add('spinning');
   viewContainer.querySelector('#balance-menu-btn').onclick = () => navigate('settings');
   viewContainer.querySelector('#balance-cycle-btn').onclick = () => navigate('breakdown');
+  const dealsBannerEl = viewContainer.querySelector('#deals-banner');
+  if (dealsBannerEl) dealsBannerEl.onclick = e => {
+    if (!e.target.closest('#deals-banner-hide')) { navigate('deals'); return; }
+    localStorage.setItem(DEAL_SNOOZE_KEY, addDays(today(), 7));
+    dealsBannerEl.remove();
+  };
   const wealthBannerBtn = viewContainer.querySelector('#wealth-banner-btn');
   if (wealthBannerBtn) wealthBannerBtn.onclick = () => navigate('netWealth');
 
@@ -5917,6 +5926,194 @@ async function openCharityEditor(existing, onSaved) {
   });
 }
 
+// ── Deals & rate changes ──────────────────────────────────────────────────────
+// One planner for everything with an end date worth shopping around for: card
+// offers, insurance, broadband… (the `deals` table) plus, read live, the current
+// rate period of each account (`accountRates`, edited under Net wealth), so
+// savings and mortgage dates are never typed in twice.
+const DEAL_TYPES = {
+  card: ['💳', 'Credit card'], savings: ['🏦', 'Savings / ISA'], mortgage: ['🏡', 'Mortgage / loan'],
+  energy: ['⚡', 'Energy'], telecoms: ['📶', 'Broadband / mobile'], insurance: ['🛡️', 'Insurance'],
+  subscription: ['🔁', 'Subscription'], other: ['🏷️', 'Other'],
+};
+const DEAL_LOOK_WEEKS = 6;      // default notice before a deal ends
+const DEAL_GRACE_DAYS = 14;     // how long after the end date it keeps prompting
+
+const nextYearSameDay = iso => `${Number(iso.slice(0, 4)) + 1}${iso.slice(4) === '-02-29' ? '-02-28' : iso.slice(4)}`;
+
+// Every deal in one shape, soonest end first (open-ended last).
+async function loadDeals() {
+  const [deals, rates, accounts] = await Promise.all([db.deals.toArray(), db.accountRates.toArray(), db.accounts.toArray()]);
+  const t = today(), graceStart = addDays(t, -DEAL_GRACE_DAYS);
+  const out = deals.map(d => {
+    let end = d.endDate || '';
+    // A yearly renewal rolls on to the next one once this year's has passed.
+    while (d.repeatsYearly && end && end < graceStart) end = nextYearSameDay(end);
+    return { kind: 'deal', id: d.id, type: DEAL_TYPES[d.type] ? d.type : 'other', name: d.name, terms: d.terms || '', after: d.after || '', end,
+      look: end ? addDays(end, -7 * (d.lookWeeks ?? DEAL_LOOK_WEEKS)) : '', yearly: !!d.repeatsYearly };
+  });
+  for (const acc of accounts) {
+    if (acc.isActive === false) continue;
+    const mine = rates.filter(r => r.accountId === acc.id);
+    if (!mine.length || mine.some(r => !r.endDate)) continue;   // nothing logged, or a rate with no end
+    const r = mine.reduce((a, b) => (b.endDate > a.endDate ? b : a));
+    out.push({ kind: 'rate', id: r.id, type: acc.type === 'mortgage' ? 'mortgage' : 'savings', name: acc.name, terms: `${r.rate}% rate`, after: '',
+      end: r.endDate, look: addDays(r.endDate, -7 * DEAL_LOOK_WEEKS), yearly: false });
+  }
+  for (const d of out) d.status = !d.end ? 'open' : d.end < t ? 'ended' : d.look <= t ? 'look' : 'ok';
+  return out.sort((a, b) => (a.end || '9999').localeCompare(b.end || '9999'));
+}
+
+// Balance-page prompt: deals in their "time to look" window. ✕ hides it for a week.
+const DEAL_SNOOZE_KEY = 'pl.dealBannerHiddenUntil';
+async function dealsBannerHTML() {
+  if ((localStorage.getItem(DEAL_SNOOZE_KEY) || '') > today()) return '';
+  const due = (await loadDeals()).filter(d => d.status === 'look' || (d.status === 'ended' && d.end >= addDays(today(), -DEAL_GRACE_DAYS)));
+  if (!due.length) return '';
+  const d = due[0];
+  return `<div class="wealth-banner" id="deals-banner" style="display:flex;align-items:center;gap:8px">
+    <span style="flex:1">⏰ ${escHtml(d.name)} ${d.status === 'ended' ? 'ended' : 'ends'} ${fmtDate(d.end)}${due.length > 1 ? ` (+${due.length - 1} more)` : ''} – time to look for a new deal</span>
+    <button id="deals-banner-hide" aria-label="Hide for a week" style="background:none;border:none;color:inherit;font-size:14px;padding:0 4px">✕</button></div>`;
+}
+
+async function renderDeals() {
+  const deals = await loadDeals();
+  const t = today();
+  const row = (d, note) => `
+    <div class="settings-row deal-row" data-kind="${d.kind}" data-id="${d.id}" style="cursor:pointer">
+      <span class="settings-row-icon">${DEAL_TYPES[d.type][0]}</span>
+      <div style="flex:1;min-width:0">
+        <div style="font-size:15px;font-weight:500">${escHtml(d.name)}</div>
+        <div style="font-size:12px;color:var(--text-2);line-height:1.4">${[note, escHtml(d.terms), d.after ? `then ${escHtml(d.after)}` : ''].filter(Boolean).join(' · ')}</div>
+      </div>
+      <span class="settings-row-chevron">›</span>
+    </div>`;
+  const section = (title, html) => html ? `<div class="settings-section"><div class="settings-section-title">${title}</div><div class="settings-card">${html}</div></div>` : '';
+
+  // Planner: this month and the next eleven, each with what ends and what to start looking at.
+  const [y0, m0] = t.split('-').map(Number);
+  const months = Array.from({ length: 12 }, (_, i) => isoDate(new Date(y0, m0 - 1 + i, 1)).slice(0, 7));
+  const planner = months.map(mk => {
+    const events = [];
+    for (const d of deals) {
+      if (d.end >= t && d.end.startsWith(mk)) events.push({ date: d.end, html: row(d, `<strong style="color:var(--red)">Ends ${fmtDate(d.end)}</strong>`) });
+      if (d.look > t && d.look.startsWith(mk)) events.push({ date: d.look, html: row(d, `<strong style="color:var(--blue)">Start looking ${fmtDate(d.look)}</strong>`) });
+    }
+    events.sort((a, b) => a.date.localeCompare(b.date));
+    const label = new Date(mk + '-01T12:00:00').toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+    return `<div class="deal-month" data-month="${mk}" style="padding:10px 16px 2px;font-size:13px;font-weight:600;color:${events.length ? 'var(--text)' : 'var(--text-2)'}">${label}${events.length ? '' : ' <span style="font-weight:400">– nothing due</span>'}</div>${events.map(e => e.html).join('')}`;
+  }).join('');
+
+  const due = deals.filter(d => d.status === 'look' || d.status === 'ended');
+  const later = deals.filter(d => d.status === 'open' || d.end.slice(0, 7) > months[11]);
+
+  viewContainer.innerHTML = `
+    <div class="settings-screen">
+      <div class="screen-header">
+        <button class="icon-btn" onclick="window.app.goBack()"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><polyline points="15 18 9 12 15 6"/></svg></button>
+        <span class="screen-title">Deals & rate changes</span>
+        <div style="width:34px"></div>
+      </div>
+      <div style="display:flex;gap:8px;padding:12px">
+        <button class="btn btn-primary" id="deal-add" style="flex:1">＋ Add a deal</button>
+        <button class="btn" id="deal-import">Import</button>
+        <input type="file" id="deal-file" accept=".json,application/json" style="display:none">
+      </div>
+      ${section('Time to look', due.map(d => row(d, d.status === 'ended' ? `<strong style="color:var(--red)">Ended ${fmtDate(d.end)}</strong>` : `<strong style="color:var(--red)">Ends ${fmtDate(d.end)}</strong>`)).join(''))}
+      ${section('Next 12 months', planner)}
+      ${section('Later or no end date', later.map(d => row(d, d.end ? `Ends ${fmtDate(d.end)}` : 'No end date')).join(''))}
+      <div style="text-align:center;padding:8px 20px 80px;color:var(--text-2);font-size:11px;line-height:1.5">Savings and mortgage dates come from Account rates in the Net wealth tracker. The Balance page shows a reminder when it's time to look.</div>
+    </div>`;
+
+  const screen = viewContainer.querySelector('.settings-screen');
+  delegate(screen, 'click', '.deal-row', async (e, el) => {
+    const id = Number(el.dataset.id);
+    if (el.dataset.kind === 'deal') { const d = await db.deals.get(id); if (d) openDealEditor(d, renderDeals); return; }
+    const r = await db.accountRates.get(id);
+    const acc = r && await db.accounts.get(r.accountId);
+    if (acc) openRatePeriodForm(acc, r, renderDeals);
+  });
+  screen.querySelector('#deal-add').onclick = () => openDealEditor(null, renderDeals);
+  const fileInput = screen.querySelector('#deal-file');
+  screen.querySelector('#deal-import').onclick = () => fileInput.click();
+  fileInput.onchange = async () => {
+    const f = fileInput.files[0];
+    if (!f) return;
+    try {
+      const list = JSON.parse(await f.text()).deals || [];
+      // Same name = same deal, so re-importing updates rather than duplicates.
+      const have = new Map((await db.deals.toArray()).map(d => [d.name.toLowerCase(), d.id]));
+      for (const raw of list) {
+        const rec = dealRecord(raw);
+        if (!rec.name) continue;
+        let id = have.get(rec.name.toLowerCase());
+        if (id) await db.deals.update(id, rec);
+        else id = await db.deals.add({ ...rec, createdAt: new Date().toISOString() });
+        have.set(rec.name.toLowerCase(), id);
+        queueWrite('deals', id).catch(() => {});
+      }
+      showToast(`${list.length} deal${list.length === 1 ? '' : 's'} imported`);
+      renderDeals();
+    } catch (e) { showToast('Import failed: ' + e.message, 4000); }
+  };
+}
+
+const dealRecord = x => ({
+  name: String(x.name || '').trim(), type: DEAL_TYPES[x.type] ? x.type : 'other',
+  terms: String(x.terms || '').trim(), after: String(x.after || '').trim(),
+  endDate: /^\d{4}-\d{2}-\d{2}$/.test(x.endDate || '') ? x.endDate : '',
+  lookWeeks: Number(x.lookWeeks ?? DEAL_LOOK_WEEKS), repeatsYearly: !!x.repeatsYearly,
+  notes: String(x.notes || '').trim(),
+});
+
+function openDealEditor(item, onSaved) {
+  const x = item || { type: 'card', lookWeeks: DEAL_LOOK_WEEKS };
+  const overlay = document.createElement('div');
+  overlay.className = 'sheet-overlay';
+  const field = (label, html) => `<div class="form-group"><label class="form-label">${label}</label>${html}</div>`;
+  overlay.innerHTML = `
+    <div class="sheet" style="max-height:92vh">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header"><span class="sheet-title">${item ? 'Edit' : 'Add a'} deal</span><button class="sheet-close" id="dl-close">✕</button></div>
+      <div class="sheet-body" style="padding:16px;overflow-y:auto;max-height:calc(92vh - 60px)">
+        ${field('Name', `<input class="form-input" id="dl-name" value="${escHtml(x.name)}" placeholder="e.g. Car insurance" maxlength="80">`)}
+        ${field('Type', `<select class="form-select" id="dl-type">${Object.entries(DEAL_TYPES).map(([k, [icon, label]]) => `<option value="${k}" ${x.type === k ? 'selected' : ''}>${icon} ${label}</option>`).join('')}</select>`)}
+        ${field('What you get now', `<input class="form-input" id="dl-terms" value="${escHtml(x.terms)}" placeholder="e.g. 1% cashback" maxlength="120">`)}
+        ${field('What it changes to', `<input class="form-input" id="dl-after" value="${escHtml(x.after)}" placeholder="e.g. 0.25% cashback" maxlength="120">`)}
+        <div style="display:flex;gap:8px">
+          <div style="flex:1">${field('Ends (blank if open)', `<input class="form-input" id="dl-end" type="date" value="${escHtml(x.endDate)}">`)}</div>
+          <div style="flex:1">${field('Start looking', `<select class="form-select" id="dl-look">${[...new Set([2, 4, 6, 8, 12, x.lookWeeks ?? DEAL_LOOK_WEEKS])].sort((a, b) => a - b).map(w => `<option value="${w}" ${w === (x.lookWeeks ?? DEAL_LOOK_WEEKS) ? 'selected' : ''}>${w} weeks before</option>`).join('')}</select>`)}</div>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;font-size:14px;padding:4px 0 10px"><input type="checkbox" id="dl-yearly" ${x.repeatsYearly ? 'checked' : ''}> Renews every year (e.g. insurance)</label>
+        ${field('Notes', `<textarea class="form-input" id="dl-notes" rows="3">${escHtml(x.notes)}</textarea>`)}
+        <button class="btn btn-primary btn-full" id="dl-save" style="margin-bottom:10px">Save</button>
+        ${item ? '<button class="btn btn-full" id="dl-del" style="color:var(--red);margin-bottom:20px">Delete</button>' : ''}
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  const q = id => overlay.querySelector(id);
+  overlay.onclick = e => { if (e.target === overlay) overlay.remove(); };
+  q('#dl-close').onclick = () => overlay.remove();
+  q('#dl-save').onclick = async () => {
+    const rec = dealRecord({
+      name: q('#dl-name').value, type: q('#dl-type').value, terms: q('#dl-terms').value, after: q('#dl-after').value,
+      endDate: q('#dl-end').value, lookWeeks: q('#dl-look').value, repeatsYearly: q('#dl-yearly').checked, notes: q('#dl-notes').value,
+    });
+    if (!rec.name) { showToast('Add a name'); return; }
+    let id = item?.id;
+    if (id) await db.deals.update(id, rec);
+    else id = await db.deals.add({ ...rec, createdAt: new Date().toISOString() });
+    queueWrite('deals', id).catch(() => {});
+    overlay.remove(); showToast('Saved'); onSaved?.();
+  };
+  q('#dl-del')?.addEventListener('click', async () => {
+    if (!confirm('Delete this deal?')) return;
+    await db.deals.delete(item.id);
+    queueDelete('deals', item.id).catch(() => {});
+    overlay.remove(); showToast('Deleted'); onSaved?.();
+  });
+}
+
 // ── MoneyFriendOwe: informal money lent to friends ────────────────────────────
 // A simple ledger of money owed to me by friends (tickets, holidays, etc.).
 // Outstanding loans are listed; ticking one marks it paid and tucks it into a
@@ -8046,8 +8243,9 @@ async function renderSettings() {
         </div>
       </div>
       <div class="settings-section">
-        <div class="settings-section-title">Savings</div>
+        <div class="settings-section-title">Savings & deals</div>
         <div class="settings-card">
+          <div class="settings-row" id="nav-deals"><span class="settings-row-icon">🏷️</span><span class="settings-row-label">Deals & rate changes</span><span class="settings-row-chevron">›</span></div>
           <div class="settings-row" id="savings-target-row" style="cursor:pointer"><span class="settings-row-icon">💛</span><span class="settings-row-label">Savings targets</span><span style="color:var(--text-2);font-size:14px;margin-left:auto">${fmt(activeSavings)}/mo now</span><span class="settings-row-chevron">›</span></div>
         </div>
       </div>
@@ -8072,7 +8270,7 @@ async function renderSettings() {
         </div>
       </div>
       ${syncSection}
-      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 23 Dec 2026 at 10:20 GMT (v120)</div>
+      <div style="text-align:center;padding:20px;color:var(--text-2);font-size:12px">App updated: 23 Dec 2026 at 11:06 GMT (v121)</div>
     </div>
   `;
   viewContainer.querySelector('#savings-target-row').onclick = () => openSavingsSheet();
@@ -8100,6 +8298,7 @@ async function renderSettings() {
   viewContainer.querySelector('#nav-charity').onclick = () => navigate('charity');
   viewContainer.querySelector('#nav-pension').onclick = () => navigate('pension');
   viewContainer.querySelector('#nav-bank-gilulu').onclick = () => navigate('bankGilulu');
+  viewContainer.querySelector('#nav-deals').onclick = () => navigate('deals');
   viewContainer.querySelector('#nav-tax-returns').onclick = () => navigate('taxReturns');
   viewContainer.querySelector('#nav-import').onclick = () => navigate('import');
   viewContainer.querySelector('#export-btn').onclick = exportData;
@@ -8913,7 +9112,7 @@ init().catch(console.error);
     'breakdown', 'recurring', 'extraIncomes', 'distributions', 'netWealth',
     'mortgageFree', 'helpToBuy', 'investments', 'charity', 'pension',
     'bankGilulu', 'householdBills', 'accounts', 'yearlyTrends', 'import',
-    'taxReturns', 'taxExpenses', 'moneyFriendOwe', 'groupTrips', 'tripDetail', 'bankImport',
+    'taxReturns', 'taxExpenses', 'deals', 'moneyFriendOwe', 'groupTrips', 'tripDetail', 'bankImport',
   ]);
   let startX = 0, startY = 0, tracking = false;
   viewContainer.addEventListener('touchstart', e => {

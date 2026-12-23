@@ -99,6 +99,11 @@ across their date range so they don't distort any single day.
   foreign-currency invoices); `businessPct`; `recurringMonthly` rows are
   counted per payment inside the tax year (`taxExpenseClaim`). Real receipts are
   loaded by the in-app JSON import, never committed (the repo is public).
+- `deals` — offers/contracts with an end date (Settings → Deals & rate changes):
+  `name`, `type`, `terms`, `after`, `endDate`, `lookWeeks` (notice before the
+  end), `repeatsYearly`. `loadDeals()` merges these with each active account's
+  latest `accountRates` period, and drives the planner and the Balance-page
+  reminder. The user's real deals are entered in the app, never committed.
 - `friendHoldings` / `friendTransactions` — **Bank of Gilulu**. One holding per
   person; interest is simple interest split across global rate periods
   (`bgRatePeriods` setting). The summary view aggregates every holding and charts
